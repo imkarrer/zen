@@ -213,6 +213,42 @@ func TestOpenTabMissingBinary(t *testing.T) {
 	}
 }
 
+func TestRegisterAddsWithoutStarting(t *testing.T) {
+	f := &fakeRun{t: t, replies: []string{launched}}
+	f.install()
+
+	added, err := Register("/src/repo-pr-7", `claude '/review-pr'`)
+	if err != nil || !added {
+		t.Fatalf("Register = %v, %v; want true, nil", added, err)
+	}
+	want := [][]string{{"add", "-title", "repo-pr-7", "-group", Group, "-no-parent", "-cmd", `claude '/review-pr'`, "-json", "/src/repo-pr-7"}}
+	if !reflect.DeepEqual(f.calls, want) {
+		t.Errorf("calls = %q, want %q", f.calls, want)
+	}
+}
+
+func TestRegisterKeepsExistingSession(t *testing.T) {
+	f := &fakeRun{t: t, replies: []string{exists}}
+	f.install()
+
+	added, err := Register("/src/repo-pr-7", "claude")
+	if err != nil || added {
+		t.Fatalf("Register = %v, %v; want false, nil", added, err)
+	}
+	if len(f.calls) != 1 {
+		t.Errorf("made %d calls, want only the add: %q", len(f.calls), f.calls)
+	}
+}
+
+func TestRegisterReportsFailure(t *testing.T) {
+	f := &fakeRun{t: t, replies: []string{`{"success": false, "code": "INVALID", "error": "bad path"}`}}
+	f.install()
+
+	if _, err := Register("/src/repo-pr-7", "claude"); err == nil || !strings.Contains(err.Error(), "bad path") {
+		t.Fatalf("Register error = %v, want agent-deck's message", err)
+	}
+}
+
 func listing(rows ...string) string {
 	return "[" + strings.Join(rows, ",") + "]"
 }

@@ -117,6 +117,11 @@ type WatchConfig struct {
 	MaxRetries          int    `yaml:"max_retries"`           // default 5
 	DigestInterval      string `yaml:"digest_interval"`       // "" = disabled, e.g. "2h"
 
+	// ReviewSessions makes the daemon prepare a worktree for every direct
+	// review request, not only those from authors, and register an unstarted
+	// agent-deck session for it. Requires terminal: agent-deck.
+	ReviewSessions bool `yaml:"review_sessions"`
+
 	// Deprecated: merged-review cleanup is gated by CleanupAfterMerge. Still
 	// parsed so existing config files load; the daemon no longer reads it.
 	CleanupAfterDays int `yaml:"cleanup_after_days,omitempty"`
@@ -315,6 +320,9 @@ func finish(cfg *Config) (*Config, error) {
 	case "iterm", "ghostty", "kitty", "macos", "tmux", "agent-deck":
 	default:
 		return nil, fmt.Errorf("invalid terminal type %q: must be \"iterm\", \"ghostty\", \"kitty\", \"macos\", \"tmux\", or \"agent-deck\"", cfg.Terminal)
+	}
+	if cfg.Watch.ReviewSessions && cfg.Terminal != "agent-deck" {
+		return nil, fmt.Errorf("watch.review_sessions needs terminal: agent-deck (terminal is %q)", cfg.Terminal)
 	}
 	if cfg.Repos == nil {
 		cfg.Repos = make(map[string]RepoConfig)

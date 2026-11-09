@@ -134,7 +134,7 @@ func remove(id string) error {
 // the check is treated as absent.
 func OpenTab(workDir, command string) error {
 	title := filepath.Base(workDir)
-	launch := []string{"launch", "-title", title, "-group", Group, "-no-parent", "-cmd", command, "-json", workDir}
+	launch := sessionArgs("launch", workDir, command)
 
 	r, err := call(launch...)
 	if err != nil {
@@ -219,4 +219,27 @@ func Forget(workDir string) (bool, error) {
 		removed = true
 	}
 	return removed, nil
+}
+
+// sessionArgs builds the add or launch argv for a zen session in workDir.
+func sessionArgs(verb, workDir, command string) []string {
+	return []string{verb, "-title", filepath.Base(workDir), "-group", Group, "-no-parent", "-cmd", command, "-json", workDir}
+}
+
+// Register adds an agent-deck session for workDir that runs command once
+// started, without starting it, so it waits in agent-deck's list. It reports
+// whether a session was added; a worktree that already has one is left as
+// it is.
+func Register(workDir, command string) (bool, error) {
+	r, err := call(sessionArgs("add", workDir, command)...)
+	if err != nil {
+		return false, err
+	}
+	if r.ok() {
+		return true, nil
+	}
+	if r.Code == "ALREADY_EXISTS" {
+		return false, nil
+	}
+	return false, fmt.Errorf("agent-deck add: %s", r.Error)
 }
