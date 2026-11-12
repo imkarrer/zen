@@ -497,7 +497,7 @@ func pollOnce(ctx context.Context, st *reconciler.PollMemory, queue workqueue.In
 		}
 
 		if exists {
-			syncReviewSession(st, key, worktreePath)
+			syncReviewSession(st, key, wt.Resolve(cfg, short, wt.PRName(short, pr.Number)))
 		}
 
 		if reconciler.ShouldNotifyNew(st.NotifiedNew[key], exists) {
