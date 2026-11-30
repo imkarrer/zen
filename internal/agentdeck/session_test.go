@@ -41,6 +41,12 @@ const (
 	dead     = `{"id": "old-1", "status": "error"}`
 	stopped  = `{"id": "old-1", "status": "stopped"}`
 	live     = `{"id": "old-1", "status": "waiting"}`
+	// exitedShell is what agent-deck v1.16.36 reports for a shell session
+	// whose command exited 0: idle, like a running shell, but with substate
+	// process-exited and an exit code.
+	exitedShell  = `{"id": "old-1", "tool": "shell", "status": "idle", "substate": "process-exited", "exit_code": 0}`
+	runningShell = `{"id": "old-1", "tool": "shell", "status": "idle"}`
+	vanished     = `{"success": false, "code": "NOT_FOUND", "error": "session 'old-1' not found"}`
 )
 
 func launchArgs(workDir, command string) []string {
@@ -62,7 +68,7 @@ func TestOpenTabLaunches(t *testing.T) {
 }
 
 func TestOpenTabReplacesDeadSession(t *testing.T) {
-	for _, status := range []string{dead, stopped} {
+	for _, status := range []string{dead, stopped, exitedShell} {
 		f := &fakeRun{t: t, replies: []string{exists, status, removed, launched}}
 		f.install()
 
@@ -83,7 +89,7 @@ func TestOpenTabReplacesDeadSession(t *testing.T) {
 }
 
 func TestOpenTabLeavesLiveSessionAlone(t *testing.T) {
-	for _, status := range []string{live, `{"id": "old-1", "status": "running"}`, `{"id": "old-1", "status": "starting"}`, `{"id": "old-1"}`} {
+	for _, status := range []string{live, runningShell, `{"id": "old-1", "status": "running"}`, `{"id": "old-1", "status": "starting"}`, `{"id": "old-1"}`} {
 		f := &fakeRun{t: t, replies: []string{exists, status}}
 		f.install()
 
@@ -99,6 +105,42 @@ func TestOpenTabLeavesLiveSessionAlone(t *testing.T) {
 		if len(f.calls) != 2 {
 			t.Errorf("with %s: made %d calls, want launch then show only: %q", status, len(f.calls), f.calls)
 		}
+	}
+}
+
+// TestOpenTabRelaunchesVanishedSession covers a session removed between the
+// launch that reported it and the show: it is absent, not live, so zen
+// launches again without a remove.
+func TestOpenTabRelaunchesVanishedSession(t *testing.T) {
+	f := &fakeRun{t: t, replies: []string{exists, vanished, launched}}
+	f.install()
+
+	if err := OpenTab("/src/zen-pr-32", "claude"); err != nil {
+		t.Fatalf("OpenTab: %v", err)
+	}
+	want := [][]string{
+		launchArgs("/src/zen-pr-32", "claude"),
+		{"session", "show", "-json", "old-1"},
+		launchArgs("/src/zen-pr-32", "claude"),
+	}
+	if !reflect.DeepEqual(f.calls, want) {
+		t.Errorf("calls = %q, want %q", f.calls, want)
+	}
+}
+
+func TestOpenTabReportsFailedShow(t *testing.T) {
+	f := &fakeRun{t: t, replies: []string{exists, `{"success": false, "code": "STORAGE", "error": "database locked"}`}}
+	f.install()
+
+	err := OpenTab("/src/zen-pr-32", "claude")
+	if err == nil || !strings.Contains(err.Error(), "database locked") {
+		t.Fatalf("OpenTab error = %v, want the show failure", err)
+	}
+	if strings.Contains(err.Error(), "live session") {
+		t.Errorf("a failed show was reported as a live session: %v", err)
+	}
+	if len(f.calls) != 2 {
+		t.Errorf("made %d calls, want launch then show only: %q", len(f.calls), f.calls)
 	}
 }
 
@@ -185,6 +227,52 @@ func TestRegisterAddsWithoutStarting(t *testing.T) {
 	}
 }
 
+// An agent stack launch has no claude or codex binary for agent-deck to
+// recognise, so zen names the tool and hands the command over as the wrapper.
+func TestStackLaunchKeepsItsAgentTool(t *testing.T) {
+	const cmd = `AGENT_STACKS_DIR='/zen/stacks/repo-pr-7' ZEN_AGENT='claude' '/stacks/bin/review' '/review-pr'`
+	for _, verb := range []string{"launch", "add"} {
+		f := &fakeRun{t: t, replies: []string{launched}}
+		f.install()
+
+		var err error
+		if verb == "launch" {
+			err = OpenTab("/src/repo-pr-7", cmd)
+		} else {
+			_, err = Register("/src/repo-pr-7", cmd)
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", verb, err)
+		}
+		want := [][]string{{verb, "-title", "repo-pr-7", "-group", Group, "-no-parent", "-c", "claude", "-wrapper", cmd, "-json", "/src/repo-pr-7"}}
+		if !reflect.DeepEqual(f.calls, want) {
+			t.Errorf("%s: calls = %q, want %q", verb, f.calls, want)
+		}
+	}
+}
+
+func TestStackTool(t *testing.T) {
+	tests := []struct {
+		name, command, want string
+	}{
+		{"claude stack", `AGENT_STACKS_DIR='/d' ZEN_AGENT='claude' '/s/launch' '/review-pr'`, "claude"},
+		{"codex stack", `AGENT_STACKS_DIR='/d' ZEN_AGENT='codex' '/s/launch' resume 'id'`, "codex"},
+		{"quote in the staging directory", `AGENT_STACKS_DIR='/o'\''brien/d' ZEN_AGENT='claude' '/s/launch'`, "claude"},
+		{"bare agent binary", `claude --model opus '/review-pr'`, ""},
+		{"stack without the agent kind", `AGENT_STACKS_DIR='/d' '/s/launch'`, ""},
+		{"agent agent-deck has no tool for", `AGENT_STACKS_DIR='/d' ZEN_AGENT='aider' '/s/launch'`, ""},
+		{"the name only inside the prompt", `claude 'set ZEN_AGENT='\''claude'\'' first'`, ""},
+		{"the name after the launcher", `AGENT_STACKS_DIR='/d' '/s/launch' ZEN_AGENT='claude' `, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := stackTool(tt.command); got != tt.want {
+				t.Errorf("stackTool(%q) = %q, want %q", tt.command, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestRegisterKeepsExistingSession(t *testing.T) {
 	f := &fakeRun{t: t, replies: []string{exists}}
 	f.install()
@@ -207,37 +295,88 @@ func TestRegisterReportsFailure(t *testing.T) {
 	}
 }
 
-func TestForgetRemovesDeadSessionAtPath(t *testing.T) {
-	f := &fakeRun{t: t, replies: []string{`{"id": "s-1", "status": "error", "path": "/src/repo-pr-7"}`, removed}}
-	f.install()
+func listing(rows ...string) string {
+	return "[" + strings.Join(rows, ",") + "]"
+}
 
-	gone, err := Forget("/src/repo-pr-7")
-	if err != nil || !gone {
-		t.Fatalf("Forget = %v, %v; want true, nil", gone, err)
-	}
-	want := [][]string{{"session", "show", "-json", "repo-pr-7"}, {"session", "remove", "-force", "-json", "s-1"}}
-	if !reflect.DeepEqual(f.calls, want) {
-		t.Errorf("calls = %q, want %q", f.calls, want)
+const (
+	zenRow       = `{"id": "old-1", "title": "zen-pr-32", "path": "/src/zen-pr-32", "group": "zen", "status": "error"}`
+	otherGroup   = `{"id": "mine-1", "title": "zen-pr-32", "path": "/src/zen-pr-32", "group": "my-sessions", "status": "error"}`
+	otherPath    = `{"id": "mine-2", "title": "zen-pr-32", "path": "/elsewhere/zen-pr-32", "group": "zen", "status": "error"}`
+	otherTitle   = `{"id": "mine-3", "title": "renamed", "path": "/src/zen-pr-32", "group": "zen", "status": "error"}`
+	unrelatedRow = `{"id": "mine-4", "title": "zen-pr-33", "path": "/src/zen-pr-33", "group": "zen", "status": "error"}`
+)
+
+func TestForgetRemovesOnlyZensExitedSession(t *testing.T) {
+	for _, status := range []string{dead, stopped, exitedShell} {
+		f := &fakeRun{t: t, replies: []string{listing(otherGroup, otherPath, otherTitle, unrelatedRow, zenRow), status, removed}}
+		f.install()
+
+		got, err := Forget("/src/zen-pr-32/")
+		if err != nil || !got {
+			t.Fatalf("Forget with %s = %v, %v; want true, nil", status, got, err)
+		}
+		want := [][]string{
+			{"list", "-json"},
+			{"session", "show", "-json", "old-1"},
+			{"session", "remove", "-force", "-json", "old-1"},
+		}
+		if !reflect.DeepEqual(f.calls, want) {
+			t.Errorf("with %s: calls = %q, want %q", status, f.calls, want)
+		}
 	}
 }
 
-func TestForgetLeavesOtherSessionsAlone(t *testing.T) {
-	for name, reply := range map[string]string{
-		"not found":    `{"success": false, "code": "NOT_FOUND", "error": "session 'repo-pr-7' not found"}`,
-		"another path": `{"id": "s-1", "status": "error", "path": "/elsewhere/repo-pr-7"}`,
-		"live agent":   `{"id": "s-1", "status": "waiting", "path": "/src/repo-pr-7"}`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			f := &fakeRun{t: t, replies: []string{reply}}
-			f.install()
+func TestForgetLeavesLiveSession(t *testing.T) {
+	for _, status := range []string{live, runningShell, `{"id": "old-1", "status": "starting"}`} {
+		f := &fakeRun{t: t, replies: []string{listing(zenRow), status}}
+		f.install()
 
-			gone, err := Forget("/src/repo-pr-7")
-			if err != nil || gone {
-				t.Fatalf("Forget = %v, %v; want false, nil", gone, err)
-			}
-			if len(f.calls) != 1 {
-				t.Errorf("made %d calls, want only the show: %q", len(f.calls), f.calls)
-			}
-		})
+		got, err := Forget("/src/zen-pr-32")
+		if err == nil || got || !strings.Contains(err.Error(), "still running") {
+			t.Fatalf("Forget with %s = %v, %v; want false and a still-running error", status, got, err)
+		}
+		if len(f.calls) != 2 {
+			t.Errorf("with %s: made %d calls, want list then show only: %q", status, len(f.calls), f.calls)
+		}
+	}
+}
+
+func TestForgetWithoutMatch(t *testing.T) {
+	for _, out := range []string{"[]", "", listing(otherGroup, otherPath, otherTitle, unrelatedRow)} {
+		f := &fakeRun{t: t, replies: []string{out}}
+		f.install()
+
+		got, err := Forget("/src/zen-pr-32")
+		if err != nil || got {
+			t.Fatalf("Forget with list %q = %v, %v; want false, nil", out, got, err)
+		}
+		if len(f.calls) != 1 {
+			t.Errorf("with list %q: made %d calls, want list only: %q", out, len(f.calls), f.calls)
+		}
+	}
+}
+
+func TestForgetSkipsVanishedSession(t *testing.T) {
+	f := &fakeRun{t: t, replies: []string{listing(zenRow), vanished}}
+	f.install()
+
+	got, err := Forget("/src/zen-pr-32")
+	if err != nil || got {
+		t.Fatalf("Forget = %v, %v; want false, nil", got, err)
+	}
+}
+
+func TestForgetReportsFailures(t *testing.T) {
+	for name, replies := range map[string][]string{
+		"unreadable list": {"No sessions"},
+		"failed remove":   {listing(zenRow), dead, `{"success": false, "error": "locked"}`},
+	} {
+		f := &fakeRun{t: t, replies: replies}
+		f.install()
+
+		if got, err := Forget("/src/zen-pr-32"); err == nil || got {
+			t.Errorf("%s: Forget = %v, %v; want false and an error", name, got, err)
+		}
 	}
 }

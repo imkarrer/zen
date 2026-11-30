@@ -283,7 +283,7 @@ func watchDaemon() error {
 	slackQueue := inmem.NewWorkQueue(10)
 	setupRec := reconciler.NewSetupReconciler(cfg)
 	cleanupRec := reconciler.NewCleanupReconciler(cfg)
-	setupRec.OnCreated(func(path string) { registerReviewSession(path) })
+	setupRec.OnCreated(func(repo, path string) { registerReviewSession(repo, path) })
 	cleanupRec.OnRemoved(forgetReviewSession)
 
 	st := loadCheckState()
@@ -497,7 +497,7 @@ func pollOnce(ctx context.Context, st *reconciler.PollMemory, queue workqueue.In
 		}
 
 		if exists {
-			syncReviewSession(st, key, wt.Resolve(cfg, short, wt.PRName(short, pr.Number)))
+			syncReviewSession(st, key, short, wt.Resolve(cfg, short, wt.PRName(short, pr.Number)))
 		}
 
 		if reconciler.ShouldNotifyNew(st.NotifiedNew[key], exists) {
@@ -559,6 +559,48 @@ func reviewWorktreeHEAD(c *config.Config, repo string, prNumber int) (exists boo
 		head = h
 	}
 	return true, head
+}
+
+// notifyUnconfiguredReviewRequests notifies once for each review request in a
+// repository that is not in `repos:`. The per-repository poll above cannot see
+// those, and the daemon cannot prepare a worktree for them either, since it
+// has no clone; a notification is all it can do. This is a separate unscoped
+// search, so its results never compete with the configured repositories'
+// for a page.
+func notifyUnconfiguredReviewRequests(ctx context.Context, st *reconciler.PollMemory) {
+	reviews, err := ghpkg.GetReviewRequests(ctx, "", cfg.IgnoreDrafts)
+	if err != nil {
+		fmt.Printf("[%s] Error fetching review requests outside configured repos: %v\n", time.Now().Format(time.RFC3339), err)
+		return
+	}
+	for _, pr := range unconfiguredToNotify(cfg, reviews, st) {
+		fmt.Printf("[%s] New PR review request outside configured repos: %s#%d - %s (by %s)\n",
+			time.Now().Format(time.RFC3339), pr.Repository.NameWithOwner, pr.Number, pr.Title, pr.Author.Login)
+		notify.PRReview(pr.Number, pr.Title, pr.Author.Login, pr.Repository.NameWithOwner)
+	}
+}
+
+// unconfiguredToNotify returns the review requests in unconfigured
+// repositories that have not been notified yet, and records them in st so the
+// next poll stays quiet. They are keyed by owner/repo rather than a short
+// name, which a configured repo's key never contains. A legacy state file is
+// absorbed without notifying, as the configured poll does.
+func unconfiguredToNotify(c *config.Config, reviews []ghpkg.ReviewRequest, st *reconciler.PollMemory) []ghpkg.ReviewRequest {
+	var out []ghpkg.ReviewRequest
+	for _, pr := range reviews {
+		if _, ok := c.ConfiguredRepo(pr.Repository.NameWithOwner); ok {
+			continue
+		}
+		key := reconciler.MakePRKey(pr.Repository.NameWithOwner, pr.Number)
+		if st.NotifiedNew[key] {
+			continue
+		}
+		st.NotifiedNew[key] = true
+		if !st.LegacySeen {
+			out = append(out, pr)
+		}
+	}
+	return out
 }
 
 func shortSHA(sha string) string {
@@ -680,74 +722,40 @@ func rotateLogIfNeeded() {
 	fmt.Printf("[%s] Log rotated (previous log saved as watch.log.1)\n", time.Now().Format(time.RFC3339))
 }
 
-// notifyUnconfiguredReviewRequests notifies once for each review request in a
-// repository that is not in `repos:`. The per-repository poll above cannot see
-// those, and the daemon cannot prepare a worktree for them either, since it
-// has no clone; a notification is all it can do. This is a separate unscoped
-// search, so its results never compete with the configured repositories'
-// for a page.
-func notifyUnconfiguredReviewRequests(ctx context.Context, st *reconciler.PollMemory) {
-	reviews, err := ghpkg.GetReviewRequests(ctx, "", cfg.IgnoreDrafts)
-	if err != nil {
-		fmt.Printf("[%s] Error fetching review requests outside configured repos: %v\n", time.Now().Format(time.RFC3339), err)
-		return
-	}
-	for _, pr := range unconfiguredToNotify(cfg, reviews, st) {
-		fmt.Printf("[%s] New PR review request outside configured repos: %s#%d - %s (by %s)\n",
-			time.Now().Format(time.RFC3339), pr.Repository.NameWithOwner, pr.Number, pr.Title, pr.Author.Login)
-		notify.PRReview(pr.Number, pr.Title, pr.Author.Login, pr.Repository.NameWithOwner)
-	}
-}
-
-// unconfiguredToNotify returns the review requests in unconfigured
-// repositories that have not been notified yet, and records them in st so the
-// next poll stays quiet. They are keyed by owner/repo rather than a short
-// name, which a configured repo's key never contains. A legacy state file is
-// absorbed without notifying, as the configured poll does.
-func unconfiguredToNotify(c *config.Config, reviews []ghpkg.ReviewRequest, st *reconciler.PollMemory) []ghpkg.ReviewRequest {
-	var out []ghpkg.ReviewRequest
-	for _, pr := range reviews {
-		if _, ok := c.ConfiguredRepo(pr.Repository.NameWithOwner); ok {
-			continue
-		}
-		key := reconciler.MakePRKey(pr.Repository.NameWithOwner, pr.Number)
-		if st.NotifiedNew[key] {
-			continue
-		}
-		st.NotifiedNew[key] = true
-		if !st.LegacySeen {
-			out = append(out, pr)
-		}
-	}
-	return out
-}
-
 // syncReviewSession registers an agent-deck session for an open review
 // request's existing worktree the first time the poll sees it, and records
 // that in st. A worktree created before watch.review_sessions was turned on
 // gets its session this way; one the daemon creates is registered by the
 // setup hook and recorded here on the next poll. A session deleted in
 // agent-deck after that is not registered again.
-func syncReviewSession(st *reconciler.PollMemory, key, worktreePath string) {
+func syncReviewSession(st *reconciler.PollMemory, key, repo, worktreePath string) {
 	if st.Sessions[key] {
 		return
 	}
-	if registerReviewSession(worktreePath) {
+	if registerReviewSession(repo, worktreePath) {
 		st.Sessions[key] = true
 	}
 }
 
 // registerReviewSession adds an unstarted agent-deck session for a review
-// worktree, running the command `zen review` would launch. It reports whether
-// the worktree now has a session, added or already there. Gated on
-// watch.review_sessions, read at call time so a config reload takes effect.
-func registerReviewSession(worktreePath string) bool {
+// worktree in repo, running the command `zen review` would launch, through
+// the repo's review stack when one is configured. It reports whether the
+// worktree now has a session, added or already there. A stack that does not
+// resolve registers nothing, so the next poll tries again once the config or
+// the launcher is fixed. Gated on watch.review_sessions, read at call time so
+// a config reload takes effect.
+func registerReviewSession(repo, worktreePath string) bool {
 	if !cfg.Watch.ReviewSessions {
+		return false
+	}
+	stack, err := cfg.ResolveStack(config.ReviewStack, repo, "")
+	if err != nil {
+		fmt.Printf("[%s] Warning: no agent-deck session for %s: %v\n", time.Now().Format(time.RFC3339), worktreePath, err)
 		return false
 	}
 	ag := cfg.NewAgent("")
 	ensureReviewPrompt(ag)
-	command := ag.StartCommand(ag.ReviewPrompt(worktreePath), "")
+	command := stack.Apply(ag, worktreePath).StartCommand(ag.ReviewPrompt(worktreePath), "")
 	added, err := agentdeck.Register(worktreePath, command)
 	if err != nil {
 		fmt.Printf("[%s] Warning: agent-deck session for %s: %v\n", time.Now().Format(time.RFC3339), worktreePath, err)

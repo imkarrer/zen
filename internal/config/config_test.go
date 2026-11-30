@@ -1,9 +1,11 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -363,6 +365,61 @@ ignore_drafts: false
 	}
 }
 
+func TestLoadKeepSessionsOnDelete(t *testing.T) {
+	tests := []struct {
+		name string
+		yaml string
+		want bool
+	}{
+		{
+			name: "omitted defaults to false",
+			yaml: `repos:
+  m:
+    full_name: o/m
+    base_path: /tmp/m
+`,
+			want: false,
+		},
+		{
+			name: "explicit true",
+			yaml: `repos:
+  m:
+    full_name: o/m
+    base_path: /tmp/m
+keep_sessions_on_delete: true
+`,
+			want: true,
+		},
+		{
+			name: "explicit false",
+			yaml: `repos:
+  m:
+    full_name: o/m
+    base_path: /tmp/m
+keep_sessions_on_delete: false
+`,
+			want: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			t.Setenv("HOME", tmpDir)
+			zenDir := filepath.Join(tmpDir, ".zen")
+			os.MkdirAll(zenDir, 0o755)
+			os.WriteFile(filepath.Join(zenDir, "config.yaml"), []byte(tt.yaml), 0o644)
+
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load() error: %v", err)
+			}
+			if cfg.KeepSessionsOnDelete != tt.want {
+				t.Errorf("KeepSessionsOnDelete = %v, want %v", cfg.KeepSessionsOnDelete, tt.want)
+			}
+		})
+	}
+}
+
 func TestWatchConfigDefaults(t *testing.T) {
 	w := WatchConfig{}
 
@@ -533,6 +590,85 @@ watch:
 	}
 	if cfg.Watch.CleanupAfterDays != 7 {
 		t.Errorf("CleanupAfterDays = %d, want 7", cfg.Watch.CleanupAfterDays)
+	}
+}
+
+func TestEquivalent(t *testing.T) {
+	parse := func(t *testing.T, s string) *Config {
+		t.Helper()
+		c, err := Parse([]byte(s))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	base := "repos:\n  a:\n    full_name: o/a\n    base_path: /p\nterminal: tmux\n"
+	tests := []struct {
+		name  string
+		other string
+		want  bool
+	}{
+		{"identical", base, true},
+		{"defaults spelled out", base + "poll_interval: 5m\nagent: claude\nclaude_bin: claude\nwatch:\n  dispatch_interval: 10s\n  concurrency: 2\n  max_retries: 5\nslack:\n  emoji: claudecode\n", true},
+		{"same duration written differently", base + "poll_interval: 300s\nwatch:\n  cleanup_after_merge: 60m\n", true},
+		{"empty lists", base + "authors: []\nwatch_paths: []\n", true},
+		{"deprecated key", base + "watch:\n  cleanup_after_days: 9\n", true},
+		{"different value", base + "poll_interval: 10m\n", false},
+		{"different authors", base + "authors: [alice]\n", false},
+		{"different repo", "repos:\n  a:\n    full_name: o/b\n    base_path: /p\nterminal: tmux\n", false},
+		{"digest enabled", base + "watch:\n  digest_interval: 2h\n", false},
+		{"empty watch_authors", "repos:\n  a:\n    full_name: o/a\n    base_path: /p\n    watch_authors: []\nterminal: tmux\n", true},
+		{"different watch_authors", "repos:\n  a:\n    full_name: o/a\n    base_path: /p\n    watch_authors: [bob]\nterminal: tmux\n", false},
+		{"waiting alerts off", base + "watch:\n  waiting_alerts: \"off\"\n", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := parse(t, base).Equivalent(parse(t, tt.other)); got != tt.want {
+				t.Errorf("Equivalent = %t, want %t", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestLoadWorktreeLayout(t *testing.T) {
+	tests := []struct {
+		name    string
+		extra   string
+		want    string
+		wantErr bool
+	}{
+		{"default is sibling", "", LayoutSibling, false},
+		{"explicit sibling", "worktree_layout: sibling\n", LayoutSibling, false},
+		{"nested", "worktree_layout: nested\n", LayoutNested, false},
+		{"invalid global rejected", "worktree_layout: inside\n", "", true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			t.Setenv("HOME", tmpDir)
+
+			zenDir := filepath.Join(tmpDir, ".zen")
+			os.MkdirAll(zenDir, 0o755)
+
+			yamlContent := `repos:
+  mono:
+    full_name: chainguard-dev/mono
+    base_path: /tmp/mono
+` + tt.extra
+			os.WriteFile(filepath.Join(zenDir, "config.yaml"), []byte(yamlContent), 0o644)
+
+			cfg, err := Load()
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("Load() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if err != nil {
+				return
+			}
+			if got := cfg.WorktreeLayoutFor("mono"); got != tt.want {
+				t.Errorf("WorktreeLayoutFor() = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -722,8 +858,120 @@ func TestAddRepoPreservesFileMode(t *testing.T) {
 	if fi.Mode().Perm() != 0o600 {
 		t.Errorf("config mode = %o, want 600 preserved", fi.Mode().Perm())
 	}
-	if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
-		t.Error("temp file should not be left behind")
+	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(path), ".config.yaml.tmp-*")); len(left) != 0 {
+		t.Errorf("temp files left behind: %v", left)
+	}
+}
+
+// symlinkedConfig points ~/.zen/config.yaml at a file in a separate
+// dotfiles directory, as stow, chezmoi and home-manager do, and returns the
+// link and its target.
+func symlinkedConfig(t *testing.T, content string, mode os.FileMode) (link, target string) {
+	t.Helper()
+	link = writeTestConfig(t, "")
+	dotfiles := t.TempDir()
+	target = filepath.Join(dotfiles, "zen-config.yaml")
+	if err := os.WriteFile(target, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, mode); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(target, 0o644) })
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	return link, target
+}
+
+func TestAddRepoFollowsSymlinkedConfig(t *testing.T) {
+	link, target := symlinkedConfig(t, "# dotfiles\nrepos: {}\n", 0o640)
+
+	if _, err := AddRepo("zen", RepoConfig{FullName: "mgreau/zen", BasePath: "~/src"}); err != nil {
+		t.Fatalf("AddRepo: %v", err)
+	}
+
+	if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("config.yaml is no longer a symlink (err %v)", err)
+	}
+	data, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "mgreau/zen") || !strings.Contains(string(data), "# dotfiles") {
+		t.Errorf("target not edited in place, got:\n%s", data)
+	}
+	if fi, _ := os.Stat(target); fi.Mode().Perm() != 0o640 {
+		t.Errorf("target mode = %o, want 640 preserved", fi.Mode().Perm())
+	}
+	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(link), "*.tmp-*")); len(left) != 0 {
+		t.Errorf("temp files left next to the link: %v", left)
+	}
+}
+
+func TestAddRepoRefusesReadOnlySymlinkTarget(t *testing.T) {
+	const content = "repos: {}\n"
+	link, target := symlinkedConfig(t, content, 0o444)
+
+	_, err := AddRepo("zen", RepoConfig{FullName: "mgreau/zen", BasePath: "~/src"})
+	if err == nil {
+		t.Fatal("AddRepo should refuse a read-only symlink target")
+	}
+	for _, want := range []string{target, "read-only", "full_name: mgreau/zen", "base_path: ~/src"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q should mention %q", err, want)
+		}
+	}
+	if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Error("the symlink must be left in place")
+	}
+	if data, _ := os.ReadFile(target); string(data) != content {
+		t.Errorf("target changed to:\n%s", data)
+	}
+}
+
+func TestAddRepoRefusesReadOnlyFile(t *testing.T) {
+	path := writeTestConfig(t, "repos: {}\n")
+	if err := os.Chmod(path, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(path, 0o644) })
+
+	_, err := AddRepo("zen", RepoConfig{FullName: "mgreau/zen", BasePath: "~/src"})
+	if err == nil || !strings.Contains(err.Error(), "read-only") {
+		t.Fatalf("AddRepo error = %v, want a read-only refusal", err)
+	}
+}
+
+// TestAddRepoConcurrent checks that concurrent registrations do not lose
+// each other's entries. Each AddRepo opens its own lock file descriptor, so
+// the flock excludes goroutines the same way it excludes processes.
+func TestAddRepoConcurrent(t *testing.T) {
+	writeTestConfig(t, "repos: {}\n")
+
+	const n = 8
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			name := fmt.Sprintf("repo%d", i)
+			if _, err := AddRepo(name, RepoConfig{FullName: "owner/" + name, BasePath: "~/src"}); err != nil {
+				t.Errorf("AddRepo(%s): %v", name, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Repos) != n {
+		t.Errorf("got %d repos after %d concurrent AddRepo calls, want %d: %v", len(cfg.Repos), n, n, cfg.RepoNames())
 	}
 }
 
@@ -773,48 +1021,6 @@ func TestAddRepo_honoursZenHome(t *testing.T) {
 				t.Fatal("AddRepo wrote to ~/.zen despite ZEN_HOME being set")
 			}
 		}
-	}
-}
-
-func TestLoadWorktreeLayout(t *testing.T) {
-	tests := []struct {
-		name    string
-		extra   string
-		want    string
-		wantErr bool
-	}{
-		{"default is sibling", "", LayoutSibling, false},
-		{"explicit sibling", "worktree_layout: sibling\n", LayoutSibling, false},
-		{"nested", "worktree_layout: nested\n", LayoutNested, false},
-		{"invalid global rejected", "worktree_layout: inside\n", "", true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			tmpDir := t.TempDir()
-			t.Setenv("HOME", tmpDir)
-
-			zenDir := filepath.Join(tmpDir, ".zen")
-			os.MkdirAll(zenDir, 0o755)
-
-			yamlContent := `repos:
-  mono:
-    full_name: chainguard-dev/mono
-    base_path: /tmp/mono
-` + tt.extra
-			os.WriteFile(filepath.Join(zenDir, "config.yaml"), []byte(yamlContent), 0o644)
-
-			cfg, err := Load()
-			if (err != nil) != tt.wantErr {
-				t.Fatalf("Load() error = %v, wantErr %v", err, tt.wantErr)
-			}
-			if err != nil {
-				return
-			}
-			if got := cfg.WorktreeLayoutFor("mono"); got != tt.want {
-				t.Errorf("WorktreeLayoutFor() = %q, want %q", got, tt.want)
-			}
-		})
 	}
 }
 

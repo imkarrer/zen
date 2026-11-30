@@ -1,7 +1,10 @@
 package worktree
 
 import (
+	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"testing"
 
 	"github.com/mgreau/zen/internal/config"
@@ -89,6 +92,67 @@ func TestListForRepoClassifiesByBranch(t *testing.T) {
 	}
 }
 
+func TestListForRepoIgnoresWorktreesOutsideBase(t *testing.T) {
+	root := t.TempDir()
+	basePath := filepath.Join(root, "base")
+	origin := filepath.Join(basePath, "mono")
+	runRemovalGit(t, root, "init", "-b", "main", origin)
+	runRemovalGit(t, origin, "config", "user.email", "test@example.com")
+	runRemovalGit(t, origin, "config", "user.name", "Test")
+	runRemovalGit(t, origin, "config", "commit.gpgsign", "false")
+	writeRemovalFile(t, origin, "tracked", "base")
+	runRemovalGit(t, origin, "add", "tracked")
+	runRemovalGit(t, origin, "commit", "-m", "initial")
+	runRemovalGit(t, origin, "worktree", "add", "-b", "inside", filepath.Join(basePath, "mono-inside"))
+	runRemovalGit(t, origin, "worktree", "add", "-b", "nested", filepath.Join(basePath, "nested", "mono-nested"))
+	runRemovalGit(t, origin, "worktree", "add", "-b", "outside", filepath.Join(root, "elsewhere", "mono-outside"))
+
+	cfg := &config.Config{Repos: map[string]config.RepoConfig{
+		"mono": {FullName: "example/mono", BasePath: basePath},
+	}}
+	wts, err := ListForRepo(cfg, "mono")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, w := range wts {
+		names = append(names, w.Name)
+	}
+	if len(names) != 1 || names[0] != "mono-inside" {
+		t.Errorf("listed %v, want only mono-inside", names)
+	}
+}
+
+func TestDirectlyUnderBase(t *testing.T) {
+	root := t.TempDir()
+	base := filepath.Join(root, "base")
+	inside := filepath.Join(base, "repo-feature")
+	nested := filepath.Join(inside, "nested")
+	outside := filepath.Join(root, "outside")
+	for _, dir := range []string{nested, outside} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	escape := filepath.Join(base, "escape")
+	if err := os.Symlink(outside, escape); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]bool{
+		inside:                         true,
+		base:                           false,
+		nested:                         false,
+		outside:                        false,
+		escape:                         false,
+		filepath.Join(base, "missing"): true,
+		filepath.Join(root, "missing"): false,
+	} {
+		if got := directlyUnderBase(path, base); got != want {
+			t.Errorf("directlyUnderBase(%s) = %v, want %v", path, got, want)
+		}
+	}
+}
+
 func TestParseRepoFromName(t *testing.T) {
 	tests := []struct {
 		name string
@@ -150,6 +214,40 @@ func TestListForRepoSkipsMainWorktreeThroughSymlink(t *testing.T) {
 	for _, w := range wts {
 		if samePath(w.Path, repoPath) {
 			t.Errorf("ListForRepo() listed the main clone %q as a worktree", w.Path)
+		}
+	}
+}
+
+// ListForRepo lists worktrees in both places zen creates them, whichever
+// layout is configured, so a switch of worktree_layout does not hide the
+// worktrees made under the old setting from `zen work`, `zen cleanup` and the
+// daemon's merged-review cleanup. A worktree anywhere else, including one
+// nested one level too deep, stays out.
+func TestListForRepoIncludesBothLayouts(t *testing.T) {
+	repoPath := testRepo(t)
+	base := filepath.Dir(repoPath)
+	gitIn(t, repoPath, "worktree", "add", "-b", "pr-1", filepath.Join(base, "origin-pr-1"))
+	gitIn(t, repoPath, "worktree", "add", "-b", "pr-2", filepath.Join(repoPath, NestedDir, "origin-pr-2"))
+	gitIn(t, repoPath, "worktree", "add", "-b", "deep", filepath.Join(repoPath, NestedDir, "x", "origin-deep"))
+	gitIn(t, repoPath, "worktree", "add", "-b", "inrepo", filepath.Join(repoPath, "other", "origin-inrepo"))
+	elsewhere, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, repoPath, "worktree", "add", "-b", "pr-3", filepath.Join(elsewhere, "origin-pr-3"))
+
+	for _, layout := range []string{config.LayoutSibling, config.LayoutNested} {
+		wts, err := ListForRepo(layoutCfg(base, layout, ""), "origin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, w := range wts {
+			names = append(names, w.Name)
+		}
+		sort.Strings(names)
+		if strings.Join(names, ",") != "origin-pr-1,origin-pr-2" {
+			t.Errorf("%s: listed %v, want origin-pr-1 and origin-pr-2", layout, names)
 		}
 	}
 }

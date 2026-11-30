@@ -5,7 +5,8 @@ import "testing"
 func TestStackCommands(t *testing.T) {
 	plain := &Stack{Launcher: "/nix/store/x/bin/zen-review", Dir: "/zen/stacks/app-pr-1"}
 	spaced := &Stack{Launcher: "/My Stacks/bin/launch", Dir: "/zen home/stacks/app-pr-1"}
-	const prefix = "AGENT_STACKS_DIR='/zen/stacks/app-pr-1' '/nix/store/x/bin/zen-review'"
+	const claudePrefix = "AGENT_STACKS_DIR='/zen/stacks/app-pr-1' ZEN_AGENT='claude' '/nix/store/x/bin/zen-review'"
+	const codexPrefix = "AGENT_STACKS_DIR='/zen/stacks/app-pr-1' ZEN_AGENT='codex' '/nix/store/x/bin/zen-review'"
 
 	tests := []struct {
 		name string
@@ -16,28 +17,28 @@ func TestStackCommands(t *testing.T) {
 	}{
 		{"claude start", Claude, plain,
 			func(a Agent) string { return a.StartCommand("review it", "opus") },
-			prefix + " --model 'opus' 'review it'"},
+			claudePrefix + " --model 'opus' 'review it'"},
 		{"claude start no model no prompt", Claude, plain,
 			func(a Agent) string { return a.StartCommand("", "") },
-			prefix},
+			claudePrefix},
 		{"claude resume", Claude, plain,
 			func(a Agent) string { return a.ResumeCommand("abc-123", "opus") },
-			prefix + " --model 'opus' --resume 'abc-123'"},
+			claudePrefix + " --model 'opus' --resume 'abc-123'"},
 		{"codex start", Codex, plain,
 			func(a Agent) string { return a.StartCommand("review it", "gpt-5-codex") },
-			prefix + " -m 'gpt-5-codex' 'review it'"},
+			codexPrefix + " -m 'gpt-5-codex' 'review it'"},
 		{"codex resume", Codex, plain,
 			func(a Agent) string { return a.ResumeCommand("abc-123", "gpt-5-codex") },
-			prefix + " resume 'abc-123' -m 'gpt-5-codex'"},
+			codexPrefix + " resume 'abc-123' -m 'gpt-5-codex'"},
 		{"prompt with single quotes", Claude, plain,
 			func(a Agent) string { return a.StartCommand("it's a 'test'", "") },
-			prefix + ` 'it'\''s a '\''test'\'''`},
+			claudePrefix + ` 'it'\''s a '\''test'\'''`},
 		{"stack path with spaces", Claude, spaced,
 			func(a Agent) string { return a.StartCommand("p", "") },
-			"AGENT_STACKS_DIR='/zen home/stacks/app-pr-1' '/My Stacks/bin/launch' 'p'"},
+			"AGENT_STACKS_DIR='/zen home/stacks/app-pr-1' ZEN_AGENT='claude' '/My Stacks/bin/launch' 'p'"},
 		{"stack path with a single quote", Codex, &Stack{Launcher: "/o'brien/stack", Dir: "/d"},
 			func(a Agent) string { return a.ResumeCommand("s", "") },
-			`AGENT_STACKS_DIR='/d' '/o'\''brien/stack' resume 's'`},
+			`AGENT_STACKS_DIR='/d' ZEN_AGENT='codex' '/o'\''brien/stack' resume 's'`},
 		{"nil stack claude start", Claude, nil,
 			func(a Agent) string { return a.StartCommand("p", "m") },
 			"claude --model 'm' 'p'"},

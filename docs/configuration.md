@@ -1,6 +1,6 @@
 # Configuration
 
-Zen reads `~/.zen/config.yaml`. Run `zen setup` for an interactive walkthrough, or edit the file directly.
+Zen reads `~/.zen/config.yaml`. Run `zen setup` for an interactive walkthrough, pass it flags for an [unattended install](#unattended-install), or edit the file directly.
 
 ## Minimal example
 
@@ -49,6 +49,12 @@ branch_prefix: mgreau
 # PR); when the PR is ready again, SHA comparison catches up. A live check at
 # reconcile time covers the race where a PR is queued while ready then drafted.
 ignore_drafts: true
+
+# Keep agent session history when `zen work delete` removes a worktree, so a
+# finished conversation can still be read or resumed elsewhere. Defaults to
+# false (session files are deleted with the worktree). Override on a single
+# run with `--keep-sessions` or `--keep-sessions=false`.
+keep_sessions_on_delete: true
 
 watch:
   dispatch_interval: "10s"      # How often to process queued work
@@ -141,9 +147,9 @@ git clone git@github.com:octo-sts/app.git && cd app
 zen repo add
 ```
 
-Everything is inferred: the short name is the clone's directory name, `base_path` is its parent directory, and `full_name` comes from the `upstream` remote when one exists (for forks, PRs live on the upstream repo), falling back to `origin`. Adding the same repo twice is a no-op, and the daemon picks up the new repo on its next poll. Comments and formatting in `config.yaml` are preserved.
+Everything is inferred: the short name is the clone's directory name, `base_path` is its parent directory, and `full_name` comes from the `upstream` remote when one exists (for forks, PRs live on the upstream repo), falling back to `origin`. Adding the same repo twice is a no-op, and the daemon picks up the new repo on its next poll. Comments in `config.yaml` are kept, but the file is rewritten: blank lines are dropped and indentation becomes two spaces. If `config.yaml` is a symlink (stow, chezmoi, home-manager), zen edits the file it points to; if that file is read-only, as in the Nix store, zen changes nothing and prints the entry to add to your dotfiles instead.
 
-You also don't have to remember the command: the first time you run `zen work new` or `zen review` from inside an unregistered clone, zen offers to register it.
+You also don't have to remember the command: the first time you run `zen work new <repo>` (with the clone's name) or `zen review <N>` (for a PR in that clone's repo) from inside an unregistered clone, zen offers to register it.
 
 To register at clone time, wrap `git clone` in your shell:
 
@@ -194,9 +200,16 @@ Your committed `.gitignore` is never modified either way: zen works on repos you
 
 zen checks with `git check-ignore` rather than by reading `.gitignore`, since a negated pattern (`!_worktrees`) or a `core.excludesFile` entry changes the answer invisibly. If the path still is not ignored after zen tries, it warns — that is the one case you have to resolve by hand.
 
-The per-repo override exists for repos where nesting is wrong for reasons zen cannot see — a Docker build context, which honours `.dockerignore` rather than `.gitignore` and would otherwise copy every worktree into the image, or tooling that walks the tree without consulting git. Note that `rg` and the Go tool are both fine: `rg` respects `.gitignore`, and `go build ./...` skips `_`-prefixed directories.
+`nested` puts every worktree inside the clone's directory tree, so anything that walks that tree sees them. The per-repo override exists for repos where that is wrong:
 
-**Changing this setting does not move existing worktrees, and does not need to.** zen looks a worktree up in git before falling back to the layout, so worktrees created under the old setting keep working — review worktrees are cleaned up `cleanup_after_days` after merge and feature worktrees go through `zen cleanup`, so the old layout empties itself. Moving one by hand is not recommended: agent sessions are keyed by worktree path, so `git worktree move` orphans the history `zen review resume` and `zen work resume` depend on.
+- **Docker builds.** A build context honours `.dockerignore`, not `.gitignore`, so it copies every worktree into the image.
+- **Test runners and watchers.** pytest, jest, tsc and IDE file watchers walk every worktree unless their own config excludes `_worktrees/`, so they collect duplicate tests and watch far more files.
+- **Claude Code's CLAUDE.md lookup.** Claude Code also reads `CLAUDE.md` from parent directories, so a review agent in a nested worktree reads the main checkout's `CLAUDE.md` as well as the PR's.
+- **Deleting the clone.** `rm -rf` of the clone removes all its worktrees with it, uncommitted work included.
+
+`rg` and the Go tool are both fine: `rg` respects `.gitignore`, and `go build ./...` skips `_`-prefixed directories.
+
+**Changing this setting does not move existing worktrees, and does not need to.** zen looks a worktree up in git at both the sibling and nested paths before falling back to the layout, and lists and cleans worktrees in both places, so worktrees created under the old setting keep working — review worktrees are cleaned up `cleanup_after_days` after merge and feature worktrees go through `zen cleanup`, so the old layout empties itself. Moving one by hand is not recommended: agent sessions are keyed by worktree path, so `git worktree move` orphans the history `zen review resume` and `zen work resume` depend on.
 
 ## Agent
 
@@ -260,7 +273,11 @@ The first value set wins, highest first:
 
 With nothing set, zen launches `claude_bin` / `codex_bin` exactly as before. When a stack is used, `zen review` and `zen work` print a `Stack: <value>` line. A value that does not exist, is not executable, or is not on `PATH` fails the command before any worktree or terminal tab is created, naming the value and the flag or key it came from.
 
-The model, prompt and `--resume <id>` arguments reach the stack unchanged. The stack runs in place of the agent binary, so the harness behind it must match `agent:`. zen builds the command in the configured agent's syntax and discovers sessions, token usage and the context file per agent, so a Claude Code stack under `agent: codex` gets Codex flags and resume never finds its sessions.
+The watch daemon resolves a stack itself when it launches a Slack task, so a bare name is looked up on the daemon's `PATH` and a relative path is resolved against the daemon's working directory, not your current shell's. `zen watch start` runs the daemon in your home directory with the environment of the shell that started it, and that `PATH` stays fixed until the daemon restarts. A value that works from your shell can therefore fail every Slack task. When the Slack watcher is on, set `stack` (and `repos.<name>.stack` for `slack.default_repo`) to an absolute path or a `~/...` path. If a Slack task's stack does not resolve, the daemon creates no worktree, logs the error, and DMs you the value, the key it came from, and a link to the thread, once per task and error.
+
+The model, prompt and `--resume <id>` arguments reach the stack unchanged. The stack runs in place of the agent binary, so the harness behind it must match `agent:`. zen builds the command in the configured agent's syntax and discovers sessions, token usage and the context file per agent, so a Claude Code stack under `agent: codex` gets Codex flags and resume never finds its sessions. zen exports `ZEN_AGENT` (`claude` or `codex`) to the stack, so one launcher can serve both by starting the harness the variable names.
+
+With `terminal: agent-deck`, a session launched through a stack is still tracked as a Claude Code or Codex session, with its status and conversation ID. With `watch.review_sessions` on, the session the daemon registers for a review request launches through that repo's review stack as well. If the stack does not resolve, the daemon logs a warning, registers nothing, and tries again on the next poll.
 
 A stack stages its plugins in `./.agent-stacks/` in the current directory by default, which would land inside the worktree and make zen refuse to remove it. zen therefore exports `AGENT_STACKS_DIR=<zen home>/stacks/<worktree directory name>` (`~/.zen/stacks/` unless `ZEN_HOME` is set) so staging happens outside the worktree. zen deletes that directory when it removes the worktree, and a failure to delete it never fails the removal.
 
@@ -288,11 +305,61 @@ A stack stages its plugins in `./.agent-stacks/` in the current directory by def
 
 Build it with `nix build` and point zen at `result/bin/zen-review` (or a path under `/nix/store`).
 
+### Example: a global stack and a per-repo review stack with Flox
+
+A [Flox](https://flox.dev) environment that installs a harness and `agent-plugin-*` packages is a stack, and one environment can include another. That gives you one stack for every session and, for a repo whose reviews need more, a second stack that adds to the first.
+
+The global stack, in `~/stacks/global/.flox/env/manifest.toml`:
+
+```toml
+[include]
+environments = [{ remote = "flox/claude" }]   # claude-code and flox-agent
+
+[install]
+agent-plugin-slack.pkg-path = "agent-stacks/agent-plugin-slack"
+```
+
+The review stack for one repo, in `~/stacks/app-review/.flox/env/manifest.toml`:
+
+```toml
+[include]
+environments = [{ dir = "../global" }]        # everything in the global stack
+
+[install]
+agent-plugin-github.pkg-path = "agent-stacks/agent-plugin-github"
+```
+
+The launcher, saved as `~/stacks/launch` and linked into each stack directory (`ln -s ../launch ~/stacks/global/launch`), activates the environment it was called from:
+
+```sh
+#!/bin/sh
+set -eu
+stack_dir=$(cd "$(dirname "$0")" && pwd)
+case "${ZEN_AGENT:-claude}" in
+  claude) exec flox activate -m run -d "$stack_dir" -- claude "$@" ;;
+  *) exec flox activate -m run -d "$stack_dir" -- flox-agent launch "$ZEN_AGENT" -- "$@" ;;
+esac
+```
+
+Then every session uses the global stack, and reviews of `app` also get the GitHub plugin:
+
+```yaml
+stack: ~/stacks/global/launch
+
+repos:
+  app:
+    full_name: octo-sts/app
+    base_path: ~/git/repo-octo-sts-app
+    review_stack: ~/stacks/app-review/launch
+```
+
+`flox-agent` stages plugins under `AGENT_STACKS_DIR`, so they land in zen's stacks directory, not in the worktree.
+
 ## Terminal
 
 `terminal: iterm`, `terminal: ghostty`, `terminal: kitty`, `terminal: macos`,
-`terminal: tmux`, or `terminal: agent-deck`. When `terminal` is unset, zen uses `tmux` if it runs inside a
-tmux session (`$TMUX` is set) and `iterm` otherwise.
+`terminal: tmux`, or `terminal: agent-deck`. When `terminal` is unset, zen uses
+`tmux` if it runs inside a tmux session (`$TMUX` is set) and `iterm` otherwise.
 
 For Ghostty tab creation on macOS:
 
@@ -325,12 +392,20 @@ tab. zen runs `agent-deck launch` with the same command it would type into a
 tab, so the session appears in agent-deck's TUI under the `zen` group, titled
 after the worktree directory. agent-deck recognises a leading `claude` or
 `codex` and tracks the session as that tool, keeping zen's model and prompt
-arguments; a launch through an env prefix runs as a shell session. Set
+arguments. A launch through an [agent stack](#agent-stacks) is tracked as
+that tool too: zen names the tool with `-c` and passes the whole command
+as agent-deck's `-wrapper`, which agent-deck runs in place of its own
+`claude` or `codex` command. Set
 `AGENTDECK_PROFILE` to pick the agent-deck profile. agent-deck allows one
-session per worktree: resuming replaces a stopped or errored one and refuses
-to start a second agent beside a live one, printing the
-`agent-deck session attach` command instead. Needs `agent-deck` on `PATH`;
-works wherever agent-deck does, macOS and Linux.
+session per worktree: resuming replaces one whose process has exited and
+refuses to start a second agent beside a live one, printing the
+`agent-deck session attach` command instead. Deleting a worktree (`zen review
+delete`, `zen work delete`, `zen cleanup`, or the daemon's merged-review
+cleanup) also removes its agent-deck session, if the session's process has
+exited; a session still running is left in place with a warning. Only the
+session zen opened is touched: group `zen`, titled after the worktree
+directory, at the worktree path. Needs `agent-deck` on `PATH`; works wherever
+agent-deck does, macOS and Linux.
 
 ## Slack task watcher
 
@@ -343,6 +418,8 @@ Setup:
 1. `slack.enabled: true` in config, plus `slack.default_repo` (required — no hardcoded default).
 2. Create a Slack app (a dedicated personal one is recommended over reusing a shared org bot) with these token scopes: `reactions:read`, `channels:history`, `groups:history`, `im:history`, `mpim:history`, `chat:write`.
 3. Export the resulting token as `ZEN_SLACK_TOKEN` in the environment the daemon starts in (`zen watch start` inherits your shell's env). The token is never written to `config.yaml` or any state file.
+
+Slack tasks launch through the work-session stack (`repos.<name>.stack`, then `stack`), like `zen work new`; see [Agent stacks](#agent-stacks) for why the value should be an absolute or `~/...` path here.
 
 If `slack.enabled` is true but `ZEN_SLACK_TOKEN` is unset, or `auth.test` fails at startup, the daemon logs a warning and runs with the Slack watcher disabled rather than failing to start.
 
@@ -379,3 +456,43 @@ Existing review worktrees stay in place. On the next poll they fast-forward if G
 `cleanup_after_days` can stay in `config.yaml`; it is ignored. After the restart, the first cleanup scan (one `cleanup_interval` later) removes every review whose PR merged more than `cleanup_after_merge` ago and passes the checks in [Merged-review cleanup](#merged-review-cleanup).
 
 Older zen wrote `seen_prs` (PR numbers only) in `last_check.json`. The first poll after upgrade absorbs that list into `notified_new` and never writes `seen_prs` again.
+
+## Unattended install
+
+`zen setup` runs without prompting when given the config as flags or as a file, for machine provisioning (cloud-init, Ansible, dotfiles, a Nix activation script):
+
+```bash
+zen setup \
+  --repo 'app=octo-sts/app:~/git/repo-octo-sts-app' \
+  --repo 'wolfi-dev/os:~/git/repo-os' \
+  --author mattmoor,wlynch \
+  --terminal tmux
+
+# or install a config file you manage yourself (comments are kept)
+zen setup --config-file ./zen-config.yaml
+generate-config | zen setup --config-file -
+```
+
+| Flag | Meaning |
+|------|---------|
+| `--repo [short=]owner/name:base_path` | A repository (repeatable). `short` defaults to `name`. Quote the value to keep `~` literal; zen expands it when it loads the config. |
+| `--author <login>` | GitHub username for PR filtering (repeatable or comma-separated) |
+| `--agent claude\|codex` | Coding agent, default `claude` |
+| `--terminal iterm\|ghostty\|kitty\|macos\|tmux` | When omitted, zen picks at runtime: `tmux` inside a tmux session, `iterm` otherwise |
+| `--branch-prefix <prefix>` | Feature branch prefix, default git `user.name` |
+| `--config-file <path>` | Install this file (`-` for stdin) instead of building one from flags. Cannot be combined with the flags above. |
+| `--force` | Replace an existing config that differs |
+| `--skip-prompts` | Do not install the agent's slash-command prompts |
+| `--non-interactive` | Never prompt, even with no other flags (fails instead) |
+
+Behaviour suited to provisioning:
+
+- **Idempotent.** If `~/.zen/config.yaml` already configures zen the same way, setup leaves it alone and exits 0. From flags, that means the same settings once defaults are applied, so a re-run still succeeds after an upgrade adds config keys. With `--config-file`, the file must be identical, since setup installs it as given. Otherwise setup exits 1 without touching the file, unless you pass `--force`, which replaces it, hand edits included. Slash-command prompts that are already installed are kept.
+- **Minimal.** Setup from flags writes only the values you give, so everything else follows zen's defaults, including defaults a later release changes.
+- **Validated up front.** The config is checked with the rules `zen` uses to load it. It also needs at least one repo whose short name is letters, digits, `.`, `_` or `-` (it names worktree directories), with an `owner/name` `full_name` and a `base_path`. Unknown keys such as a misspelt `authers:` are errors too, and so is a file with more than one YAML document (`---`), since zen reads only the first. A bad value fails the install rather than the first command after it. Interactive `zen setup` applies the same rules and asks again on a bad answer.
+- **Atomic.** The file is written to a temporary file, flushed to disk and renamed, so a running daemon never reads a partial config and a crash right after provisioning cannot leave an empty one. If `~/.zen/config.yaml` is a symlink (stow, chezmoi, home-manager), setup writes to the link's target, even one that does not exist yet, and keeps the link and the file's permissions. Running as root, setup refuses to follow a symlink that root does not own, so another user cannot redirect root's write.
+- **No hang without a terminal.** Interactive `zen setup` with stdin closed (for example `</dev/null`) exits with an error instead of waiting forever.
+- **Run it as the user who runs zen.** Setup writes `~/.zen` and the agent's prompts under `$HOME`, and the files it creates belong to whoever runs it. Provisioning that runs as root should switch to the target user first: `sudo -u alice -H zen setup ...`, or `become_user: alice` in Ansible. Pointing `HOME` or `ZEN_HOME` at another user's home from root leaves root-owned files there that the user's daemon cannot write.
+- `ZEN_HOME` moves the config and state directory away from `~/.zen`, for example to test a config without touching your own.
+
+Setup does not authenticate GitHub or start the daemon. Run `gh auth login --with-token` (or set `GH_TOKEN`) and `zen watch start` as separate provisioning steps.

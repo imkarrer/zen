@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/mgreau/zen/internal/agent"
 	"github.com/mgreau/zen/internal/config"
 	"github.com/mgreau/zen/internal/gitrepo"
 	"github.com/mgreau/zen/internal/terminal"
@@ -36,10 +37,13 @@ Optionally provide a context string to use as the initial Claude prompt.`,
 var workDeleteCmd = &cobra.Command{
 	Use:   "delete <name>",
 	Short: "Delete a feature worktree by name or path",
-	Long: `Delete a feature worktree and its Claude session files.
+	Long: `Delete a feature worktree and its agent session files.
+
+Session files are kept instead when keep_sessions_on_delete is true in config
+or --keep-sessions is given.
 
 Accepts a worktree name (e.g., mono-factory-v2-agentic) or full path.
-Shows a summary of what will be removed before confirming.`,
+Shows a summary of what will be removed or kept before confirming.`,
 	Args: cobra.ExactArgs(1),
 	RunE: runWorkDelete,
 }
@@ -55,6 +59,7 @@ var (
 	workNewNoITerm  bool
 	workNewModel    string
 	workDeleteForce bool
+	workDeleteKeep  bool
 )
 
 func init() {
@@ -63,6 +68,7 @@ func init() {
 	addAgentFlag(workNewCmd)
 	addStackFlag(workNewCmd)
 	workDeleteCmd.Flags().BoolVarP(&workDeleteForce, "force", "f", false, "Skip confirmation")
+	workDeleteCmd.Flags().BoolVar(&workDeleteKeep, "keep-sessions", false, "Keep agent session files (overrides config when set)")
 	addResumeFlags(workResumeCmd)
 	workCmd.AddCommand(workNewCmd)
 	workCmd.AddCommand(workDeleteCmd)
@@ -159,6 +165,13 @@ func runWorkNew(cmd *cobra.Command, args []string) error {
 		context = args[2]
 	}
 
+	// Resolve the agent first: a bad --agent must fail before anything is
+	// created, or a retry hits "worktree already exists".
+	ag, err := resolveAgent()
+	if err != nil {
+		return err
+	}
+
 	// Validate repo exists in config. On first use from inside an
 	// unregistered clone whose name matches, offer to register it.
 	basePath := cfg.RepoBasePath(repo)
@@ -210,10 +223,6 @@ func runWorkNew(cmd *cobra.Command, args []string) error {
 		fmt.Printf("  Model:  %s\n", ui.CyanText(workNewModel))
 	}
 
-	ag, err := resolveAgent()
-	if err != nil {
-		return err
-	}
 	printStack(stack)
 	launchCmd := stack.Apply(ag, worktreePath).StartCommand(context, workNewModel)
 
@@ -277,15 +286,35 @@ func runWorkDelete(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("no worktree found matching %q", target)
 	}
 
-	ag, err := resolveAgent()
-	if err != nil {
-		return err
-	}
 	home := homeDir()
 	shortPath := ui.ShortenHome(match.Path, home)
 
-	// Gather info for summary
-	sessions, _ := ag.FindSessions(match.Path)
+	keepSessions := cfg.KeepSessionsOnDelete
+	if cmd.Flags().Changed("keep-sessions") {
+		keepSessions = workDeleteKeep
+	}
+
+	// Find sessions from every agent, not just the configured one: an
+	// imported worktree can hold a Claude session even when configured for Codex.
+	type agentSessions struct {
+		ag agent.Agent
+		n  int
+	}
+	var owners []agentSessions
+	total := 0
+	var size int64
+	for _, kind := range agent.AllKinds() {
+		a := cfg.NewAgent(string(kind))
+		s, _ := a.FindSessions(match.Path)
+		if len(s) == 0 {
+			continue
+		}
+		owners = append(owners, agentSessions{a, len(s)})
+		total += len(s)
+		for _, one := range s {
+			size += one.Size
+		}
+	}
 	age := ""
 	if days, err := wt.AgeDays(match.Path); err == nil {
 		if days == 0 {
@@ -305,8 +334,12 @@ func runWorkDelete(cmd *cobra.Command, args []string) error {
 	if age != "" {
 		fmt.Printf("  Age:       %s\n", age)
 	}
-	if len(sessions) > 0 {
-		fmt.Printf("  Sessions:  %d (%s)\n", len(sessions), sessions[0].SizeStr)
+	if total > 0 {
+		var suffix string
+		if keepSessions {
+			suffix = " (kept)"
+		}
+		fmt.Printf("  Sessions:  %d (%s)%s\n", total, humanSize(size), suffix)
 	}
 	fmt.Println()
 
@@ -329,13 +362,16 @@ func runWorkDelete(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	ui.LogSuccess("Removed worktree")
+	forgetTerminalSession(match.Path)
 
-	// Clean up agent session files
-	if len(sessions) > 0 {
-		if removed, err := ag.CleanSessions(match.Path); err != nil {
-			fmt.Printf("  %s clean session files: %v\n", ui.YellowText("Warning:"), err)
-		} else if removed > 0 {
-			ui.LogSuccess(fmt.Sprintf("Cleaned %d session file(s)", removed))
+	// Keep or clean session files consistently across all agents.
+	if !keepSessions {
+		for _, o := range owners {
+			if removed, err := o.ag.CleanSessions(match.Path); err != nil {
+				fmt.Printf("  %s clean %s session files: %v\n", ui.YellowText("Warning:"), o.ag.Kind(), err)
+			} else if removed > 0 {
+				ui.LogSuccess(fmt.Sprintf("Cleaned %d %s session file(s)", removed, o.ag.Kind()))
+			}
 		}
 	}
 

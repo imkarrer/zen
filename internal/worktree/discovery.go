@@ -117,6 +117,15 @@ func ListForRepo(cfg *config.Config, repo string) ([]Worktree, error) {
 			continue
 		}
 
+		// A repository can have linked worktrees anywhere on disk. Zen only
+		// owns the ones it creates, directly in base_path or in the clone's
+		// _worktrees directory, so ignore the rest; otherwise they are
+		// listed, classified, and offered for cleanup and deletion as if Zen
+		// had made them.
+		if !zenOwned(path, basePath, originPath) {
+			continue
+		}
+
 		// Extract branch from [branch] notation. A detached HEAD has none and
 		// is printed as "(detached HEAD)" instead.
 		branch := ""
@@ -144,6 +153,39 @@ func ListForRepo(cfg *config.Config, repo string) ([]Worktree, error) {
 	}
 
 	return worktrees, nil
+}
+
+// zenOwned reports whether path is in one of the two places zen creates
+// worktrees: directly in base_path (the sibling layout) or directly in the
+// clone's NestedDir (the nested layout). Both count whichever layout is
+// configured, so worktrees made under the previous setting are still listed
+// and cleaned up after worktree_layout changes, as Resolve still finds them.
+func zenOwned(path, basePath, originPath string) bool {
+	return directlyUnderBase(path, basePath) || directlyUnderBase(path, filepath.Join(originPath, NestedDir))
+}
+
+// directlyUnderBase reports whether path, with symlinks resolved, is a direct
+// child of base. A symlink inside base that points elsewhere does not count.
+// A path that no longer exists, such as a prunable worktree, is judged by its
+// parent directory so it can still be cleaned up.
+func directlyUnderBase(path, base string) bool {
+	parent := filepath.Dir(path)
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		parent = filepath.Dir(resolved)
+	}
+	return canonicalPath(parent) == canonicalPath(base)
+}
+
+// canonicalPath resolves symlinks and makes p absolute, falling back to the
+// unresolved form of p when it cannot be resolved.
+func canonicalPath(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		p = resolved
+	}
+	if absolute, err := filepath.Abs(p); err == nil {
+		p = absolute
+	}
+	return filepath.Clean(p)
 }
 
 // ListAll lists worktrees across all configured repositories.

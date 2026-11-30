@@ -1,16 +1,22 @@
 package config
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/mgreau/zen/internal/agent"
+	"github.com/mgreau/zen/internal/filelock"
 	"gopkg.in/yaml.v3"
 )
 
@@ -28,8 +34,11 @@ type Config struct {
 	Terminal     string                `yaml:"terminal"`     // "iterm", "ghostty", "kitty", "macos", or "agent-deck"
 	BranchPrefix string                `yaml:"branch_prefix"`
 	IgnoreDrafts bool                  `yaml:"ignore_drafts"`
-	Watch        WatchConfig           `yaml:"watch"`
-	Slack        SlackConfig           `yaml:"slack"`
+	// KeepSessionsOnDelete keeps agent session history when `zen work delete`
+	// removes a worktree.
+	KeepSessionsOnDelete bool        `yaml:"keep_sessions_on_delete"`
+	Watch                WatchConfig `yaml:"watch"`
+	Slack                SlackConfig `yaml:"slack"`
 
 	// WorktreeLayout is where new worktrees are created: "sibling"
 	// (default) beside the clone, or "nested" inside it under _worktrees/.
@@ -217,16 +226,16 @@ func (w WatchConfig) SessionScanIntervalDuration() time.Duration {
 
 // RepoConfig holds per-repository configuration.
 type RepoConfig struct {
-	FullName string `yaml:"full_name"`
-	BasePath string `yaml:"base_path"`
+	FullName    string `yaml:"full_name"`
+	BasePath    string `yaml:"base_path"`
+	Stack       string `yaml:"stack"`        // overrides the top-level stack for this repo
+	ReviewStack string `yaml:"review_stack"` // overrides stack for PR reviews in this repo
 	// WorktreeLayout overrides the global worktree_layout for this repo.
 	// Empty means inherit. Useful where nesting is wrong for reasons zen
 	// cannot see -- a Docker build context (which honours .dockerignore,
 	// not .gitignore, and would copy every worktree into the image), or a
 	// repo whose tooling walks the tree without consulting git.
 	WorktreeLayout string `yaml:"worktree_layout"`
-	Stack          string `yaml:"stack"`        // overrides the top-level stack for this repo
-	ReviewStack    string `yaml:"review_stack"` // overrides stack for PR reviews in this repo
 	// WatchAuthors lists GitHub logins whose open PRs in this repo the board
 	// shows in its Watched Authors table, whether or not they request your
 	// review. Unlike the top-level authors list, it does not change what the
@@ -268,17 +277,64 @@ func Dir() string {
 // Load reads the YAML config from ~/.zen/config.yaml.
 // Returns an error if the config file does not exist or is invalid.
 func Load() (*Config, error) {
-	yamlPath := filepath.Join(Dir(), "config.yaml")
+	yamlPath := Path()
 	data, err := os.ReadFile(yamlPath)
 	if err != nil {
 		return nil, fmt.Errorf("config file not found: %s\nRun 'zen setup' to create it", yamlPath)
 	}
 
-	cfg := &Config{}
-	if err := yaml.Unmarshal(data, cfg); err != nil {
+	cfg, err := Parse(data)
+	if err != nil {
 		return nil, fmt.Errorf("parsing %s: %w", yamlPath, err)
 	}
+	return cfg, nil
+}
 
+// Path is the config file zen reads: config.yaml under Dir.
+func Path() string {
+	return filepath.Join(Dir(), "config.yaml")
+}
+
+// Parse decodes config YAML, applies defaults for optional fields, validates
+// the agent and terminal, and expands ~ in base paths. Load uses it for the
+// config file; zen setup uses it to check a config before writing one.
+func Parse(data []byte) (*Config, error) {
+	cfg := &Config{}
+	if err := yaml.Unmarshal(data, cfg); err != nil {
+		return nil, err
+	}
+	return finish(cfg)
+}
+
+// ParseStrict is Parse, except that a key zen does not know (a typo such as
+// "authers") is an error instead of being ignored. zen setup uses it for a
+// config it installs; Load stays lenient so the daemon's live reload keeps
+// working while a config is being edited.
+func ParseStrict(data []byte) (*Config, error) {
+	cfg := &Config{}
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	err := dec.Decode(cfg)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	if err == nil {
+		// Load reads only the first document, so a second one would be
+		// installed without ever being checked or used.
+		var extra yaml.Node
+		if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+			if err != nil {
+				return nil, err
+			}
+			return nil, errors.New("config holds more than one YAML document (---); zen reads only the first")
+		}
+	}
+	return finish(cfg)
+}
+
+// finish applies defaults, validates the agent and terminal, and expands
+// paths on a decoded config.
+func finish(cfg *Config) (*Config, error) {
 	// Apply defaults for optional fields
 	if cfg.PollInterval == "" {
 		cfg.PollInterval = "5m"
@@ -333,6 +389,129 @@ func Load() (*Config, error) {
 
 	cfg.expandPaths()
 	return cfg, nil
+}
+
+// Equivalent reports whether c and o configure zen the same way once every
+// default is applied: an unset field and one set to its default compare
+// equal, as do "1h" and "60m". zen setup uses it to decide that re-running
+// the same install changes nothing, even after an upgrade adds config keys or
+// when the file was written by a version that spelled defaults out. Both
+// configs must come from Parse or ParseStrict.
+func (c *Config) Equivalent(o *Config) bool {
+	return reflect.DeepEqual(c.effective(), o.effective())
+}
+
+// effective is a copy of c with each default resolved the way the daemon and
+// commands resolve it, so two configs can be compared by value.
+func (c *Config) effective() Config {
+	e := *c
+	e.PollInterval = normalizeDuration(e.PollInterval)
+	if len(e.WatchPaths) == 0 {
+		e.WatchPaths = nil
+	}
+	if len(e.Authors) == 0 {
+		e.Authors = nil
+	}
+	if len(c.Repos) > 0 {
+		e.Repos = make(map[string]RepoConfig, len(c.Repos))
+		for name, repo := range c.Repos {
+			if len(repo.WatchAuthors) == 0 {
+				repo.WatchAuthors = nil
+			}
+			e.Repos[name] = repo
+		}
+	}
+
+	w := c.Watch
+	digest := ""
+	if d, ok := w.DigestIntervalDuration(); ok {
+		digest = d.String()
+	}
+	e.Watch = WatchConfig{
+		DispatchInterval:    w.DispatchIntervalDuration().String(),
+		CleanupInterval:     w.CleanupIntervalDuration().String(),
+		SessionScanInterval: w.SessionScanIntervalDuration().String(),
+		CleanupAfterMerge:   w.CleanupAfterMergeDuration().String(),
+		Concurrency:         w.GetConcurrency(),
+		MaxRetries:          w.GetMaxRetries(),
+		DigestInterval:      digest,
+		ReviewSessions:      w.ReviewSessions,
+		WaitingAlerts:       w.WaitingAlerts,
+		// CleanupAfterDays is deprecated and read by nothing.
+	}
+
+	sl := c.Slack
+	e.Slack = SlackConfig{
+		Enabled:      sl.Enabled,
+		Emoji:        sl.GetEmoji(),
+		DefaultRepo:  sl.DefaultRepo,
+		PollInterval: sl.PollIntervalDuration().String(),
+		AckReaction:  sl.GetAckReaction(),
+		DoneEmoji:    sl.GetDoneEmoji(),
+	}
+	return e
+}
+
+// normalizeDuration rewrites a parsable duration in canonical form ("60m" and
+// "1h" both become "1h0m0s") and leaves anything else as it is.
+func normalizeDuration(s string) string {
+	if d, err := time.ParseDuration(s); err == nil {
+		return d.String()
+	}
+	return s
+}
+
+// repoShortName is what a repo's short name may look like. It names worktree
+// directories (<short>-pr-N), so it cannot hold a path separator or space or
+// start like a flag.
+var repoShortName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+// ValidateRepos reports a config zen cannot work with: no repos, a short name
+// that cannot name a worktree directory, or a repo without an owner/name
+// full_name or a base_path. Load does not enforce this
+// (a hand-edited config may be mid-change and the daemon reloads it live);
+// zen setup does, so a provisioned machine starts with a usable config.
+func (c *Config) ValidateRepos() error {
+	if len(c.Repos) == 0 {
+		return fmt.Errorf("no repos configured")
+	}
+	for _, name := range c.sortedRepoNames() {
+		if err := ValidateRepoShortName(name); err != nil {
+			return err
+		}
+		repo := c.Repos[name]
+		if err := ValidateRepoFullName(repo.FullName); err != nil {
+			return fmt.Errorf("repo %q: %w", name, err)
+		}
+		if strings.TrimSpace(repo.BasePath) == "" {
+			return fmt.Errorf("repo %q: base_path is required", name)
+		}
+	}
+	return nil
+}
+
+// ValidateRepoShortName reports a repo short name that cannot name a worktree
+// directory.
+func ValidateRepoShortName(name string) error {
+	if !repoShortName.MatchString(name) {
+		return fmt.Errorf("repo short name %q must be letters, digits, '.', '_' or '-', starting with a letter or digit", name)
+	}
+	return nil
+}
+
+// ValidateRepoFullName reports a full_name that is not owner/name.
+func ValidateRepoFullName(full string) error {
+	owner, rest, ok := strings.Cut(full, "/")
+	if !ok || owner == "" || rest == "" || strings.Contains(rest, "/") {
+		return fmt.Errorf("full_name %q must be owner/name", full)
+	}
+	return nil
+}
+
+func (c *Config) sortedRepoNames() []string {
+	names := c.RepoNames()
+	sort.Strings(names)
+	return names
 }
 
 // validLayout rejects an unrecognised worktree_layout. Failing at load is
@@ -482,16 +661,45 @@ func (c *Config) ConfiguredRepo(full string) (string, bool) {
 	return "", false
 }
 
-// AddRepo registers short → rc in ~/.zen/config.yaml, editing the YAML
-// document in place so comments and formatting the user added survive.
+// AddRepo registers short → rc in ~/.zen/config.yaml. It edits the parsed
+// YAML document, so comments survive, but the file is re-serialised: blank
+// lines are dropped and indentation is normalised to two spaces.
 // It reports whether the file was modified: false means an identical entry
 // already exists. A short name or full name that is already configured with
 // different values is an error rather than a silent overwrite.
+//
+// A symlinked config (stow, chezmoi, home-manager) is followed and the
+// target edited, so the link and the dotfiles copy stay in step. A read-only
+// target, such as a file in the Nix store, is refused with the entry to add
+// at its source, rather than replaced by a local copy.
+//
+// The read-modify-write runs under a cross-process lock next to the target,
+// so concurrent `zen repo add` runs and first-use prompts cannot lose each
+// other's entries.
 func AddRepo(short string, rc RepoConfig) (bool, error) {
 	yamlPath := filepath.Join(Dir(), "config.yaml")
-	data, err := os.ReadFile(yamlPath)
+	target, err := filepath.EvalSymlinks(yamlPath)
 	if err != nil {
 		return false, fmt.Errorf("config file not found: %s\nRun 'zen setup' to create it", yamlPath)
+	}
+	fi, err := os.Stat(target)
+	if err != nil {
+		return false, fmt.Errorf("stat %s: %w", target, err)
+	}
+	rc.BasePath = collapseHome(rc.BasePath)
+	if fi.Mode().Perm()&0o200 == 0 {
+		return false, readOnlyConfigError(yamlPath, target, short, rc)
+	}
+
+	lock, err := filelock.Acquire(filepath.Join(filepath.Dir(target), "."+filepath.Base(target)+".zen.lock"))
+	if err != nil {
+		return false, err
+	}
+	defer lock.Release()
+
+	data, err := os.ReadFile(target)
+	if err != nil {
+		return false, fmt.Errorf("reading %s: %w", target, err)
 	}
 
 	existing := &Config{}
@@ -499,7 +707,6 @@ func AddRepo(short string, rc RepoConfig) (bool, error) {
 		return false, fmt.Errorf("parsing %s: %w", yamlPath, err)
 	}
 
-	rc.BasePath = collapseHome(rc.BasePath)
 	if prev, ok := existing.Repos[short]; ok {
 		if prev.FullName == rc.FullName && expandHome(prev.BasePath) == expandHome(rc.BasePath) {
 			return false, nil
@@ -542,21 +749,51 @@ func AddRepo(short string, rc RepoConfig) (bool, error) {
 		return false, fmt.Errorf("marshalling config: %w", err)
 	}
 
-	// Write via a temp file + rename so an interrupted write can never
-	// truncate the config, keeping the file's original permissions.
-	fi, err := os.Stat(yamlPath)
-	if err != nil {
-		return false, fmt.Errorf("stat %s: %w", yamlPath, err)
-	}
-	tmpPath := yamlPath + ".tmp"
-	if err := os.WriteFile(tmpPath, []byte(buf.String()), fi.Mode().Perm()); err != nil {
-		return false, fmt.Errorf("writing %s: %w", tmpPath, err)
-	}
-	if err := os.Rename(tmpPath, yamlPath); err != nil {
-		os.Remove(tmpPath)
-		return false, fmt.Errorf("replacing %s: %w", yamlPath, err)
+	if err := writeFileAtomic(target, []byte(buf.String()), fi.Mode().Perm()); err != nil {
+		return false, err
 	}
 	return true, nil
+}
+
+// readOnlyConfigError explains why a read-only config was not edited and
+// gives the entry to add where the file is generated from.
+func readOnlyConfigError(yamlPath, target, short string, rc RepoConfig) error {
+	where := yamlPath + " is read-only"
+	if target != yamlPath {
+		where = fmt.Sprintf("%s is a symlink to %s, which is read-only", yamlPath, target)
+	}
+	return fmt.Errorf("%s; zen will not replace it with a copy. Add this under repos: in the file it is generated from:\n\n  %s:\n    full_name: %s\n    base_path: %s",
+		where, short, rc.FullName, rc.BasePath)
+}
+
+// writeFileAtomic replaces path with data via a uniquely named temp file in
+// the same directory and a rename, so a crash never leaves a truncated file
+// and two writers never share a temp file.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("writing next to %s: %w", path, err)
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return fmt.Errorf("writing %s: %w", tmpPath, err)
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return fmt.Errorf("chmod %s: %w", tmpPath, err)
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpPath)
+		return fmt.Errorf("writing %s: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		os.Remove(tmpPath)
+		return fmt.Errorf("replacing %s: %w", path, err)
+	}
+	return nil
 }
 
 // findOrCreateMapping returns the value node for key in the mapping root,

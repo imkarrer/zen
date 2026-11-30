@@ -8,6 +8,7 @@ import (
 	"github.com/mgreau/zen/internal/agent"
 	"github.com/mgreau/zen/internal/config"
 	"github.com/mgreau/zen/internal/gitrepo"
+	"github.com/mgreau/zen/internal/terminal"
 	"github.com/mgreau/zen/internal/ui"
 	"github.com/mgreau/zen/internal/worktree"
 	"github.com/spf13/cobra"
@@ -119,5 +120,32 @@ func ensureReviewPrompt(ag agent.Agent) {
 	}
 	if installed {
 		ui.LogInfo(fmt.Sprintf("Installed /review-pr prompt for %s", ag.Kind()))
+	}
+}
+
+// humanSize formats a byte count for display.
+func humanSize(n int64) string {
+	switch {
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%d KB", n>>10)
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
+}
+
+// forgetTerminalSession removes the configured terminal's record of the session
+// zen opened in a worktree that has just been deleted, so agent-deck does not
+// keep listing a dead session. Best effort: a failure is a warning, since the
+// worktree is already gone.
+func forgetTerminalSession(worktreePath string) {
+	removed, err := terminal.ForgetSession(cfg.GetTerminal(), worktreePath)
+	if err != nil {
+		ui.LogWarn(fmt.Sprintf("agent-deck session not removed: %v", err))
+		return
+	}
+	if removed {
+		ui.LogSuccess("Removed agent-deck session")
 	}
 }

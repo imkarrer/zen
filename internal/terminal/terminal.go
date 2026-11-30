@@ -31,10 +31,10 @@ func NewTerminal(terminalType string) (Terminal, error) {
 		return &KittyTerminal{}, nil
 	case "macos":
 		return &MacOSTerminal{}, nil
-	case "agent-deck":
-		return &AgentDeckTerminal{}, nil
 	case "tmux":
 		return &TmuxTerminal{}, nil
+	case "agent-deck":
+		return &AgentDeckTerminal{}, nil
 	default:
 		return nil, fmt.Errorf("unsupported terminal type: %s", terminalType)
 	}
@@ -84,6 +84,17 @@ func (t *MacOSTerminal) OpenTab(workDir, command string) error {
 	return macos.OpenTab(workDir, command)
 }
 
+// TmuxTerminal opens each session as a new window in the current tmux session.
+type TmuxTerminal struct{}
+
+func (t *TmuxTerminal) Name() string {
+	return "tmux"
+}
+
+func (t *TmuxTerminal) OpenTab(workDir, command string) error {
+	return tmux.OpenWindow(workDir, command)
+}
+
 // AgentDeckTerminal opens sessions in agent-deck rather than a terminal
 // emulator. It is not a terminal strictly, but it takes the same workDir and
 // command, so it slots in behind the same interface.
@@ -97,13 +108,14 @@ func (t *AgentDeckTerminal) OpenTab(workDir, command string) error {
 	return agentdeck.OpenTab(workDir, command)
 }
 
-// TmuxTerminal opens each session as a new window in the current tmux session.
-type TmuxTerminal struct{}
-
-func (t *TmuxTerminal) Name() string {
-	return "tmux"
-}
-
-func (t *TmuxTerminal) OpenTab(workDir, command string) error {
-	return tmux.OpenWindow(workDir, command)
+// ForgetSession removes the record terminalType keeps of the session zen
+// opened for workDir. Call it once the worktree is deleted. Only agent-deck
+// keeps such a record, and only an exited session is removed (see
+// agentdeck.Forget); every other terminal is a no-op. It reports whether a
+// session was removed.
+func ForgetSession(terminalType, workDir string) (bool, error) {
+	if terminalType != "agent-deck" {
+		return false, nil
+	}
+	return agentdeck.Forget(workDir)
 }

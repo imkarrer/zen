@@ -36,6 +36,7 @@ zen inbox                          # see what needs your attention
 ```
 
 - Alternatively, skip `mv zen ~/bin` and [install with Nix](#install-with-nix).
+- Provisioning a machine? `zen setup --repo owner/name:~/git/path --author you` runs unattended. See [docs/configuration.md](docs/configuration.md#unattended-install).
 
 When a PR shows up in your inbox, `zen review <number>` opens that PR in a new terminal tab with Claude pre-armed and the PR context loaded. See [Prerequisites](#prerequisites) for what to install first.
 
@@ -104,7 +105,7 @@ zen work new app my-feature "initial prompt"   # with Claude prompt
 zen work new app my-feature --model opus       # pick Claude model
 zen work resume <name>                         # resume a feature session in new tab
 zen work resume <name> --model opus            # resume with a specific model
-zen work delete <name>                         # delete worktree (cleans Claude sessions too)
+zen work delete <name>                         # delete worktree (cleans agent sessions too, unless kept)
 ```
 
 Feature branches are prefixed by `branch_prefix` from config — see [docs/configuration.md](docs/configuration.md).
@@ -226,9 +227,9 @@ authors:
   - wlynch
 ```
 
-`zen setup` walks you through this interactively. The daemon hot-reloads config on every poll tick — no restart needed.
+`zen setup` walks you through this interactively, or writes it [unattended](docs/configuration.md#unattended-install) from flags or a file. The daemon hot-reloads config on every poll tick — no restart needed.
 
-To register a repo later, run `zen repo add` from inside its clone — the short name, base path, and GitHub full name are inferred from the clone and its remotes (preferring `upstream` over `origin`, so forks resolve to the repo the PRs live on). Running `zen work new` or `zen review` from inside an unregistered clone offers to register it on the spot. See [docs/configuration.md](docs/configuration.md#adding-a-repo-without-editing-yaml) for a `git clone` shell wrapper that registers at clone time.
+To register a repo later, run `zen repo add` from inside its clone — the short name, base path, and GitHub full name are inferred from the clone and its remotes (preferring `upstream` over `origin`, so forks resolve to the repo the PRs live on). Running `zen work new` for that repo, or `zen review` for one of its PRs, from inside an unregistered clone offers to register it on the spot. See [docs/configuration.md](docs/configuration.md#adding-a-repo-without-editing-yaml) for a `git clone` shell wrapper that registers at clone time.
 
 ### Claude or Codex
 
@@ -316,6 +317,8 @@ environment.systemPackages = [
 ```
 
 **home-manager:** `home.packages = [ inputs.zen.packages.${pkgs.system}.default ];`
+
+To provision the config as well, have your activation run `zen setup --config-file <file> --force` (or link the file in with `home.file`). The managed file is the source of truth: without `--force`, setup exits 1 every time that file changes, and with it, edits made to `~/.zen/config.yaml` by hand are replaced. See [unattended install](docs/configuration.md#unattended-install).
 
 **Any Nix install:**
 
