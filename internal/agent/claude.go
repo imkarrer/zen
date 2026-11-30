@@ -27,7 +27,7 @@ func (a *claudeAgent) WithStack(st *Stack) Agent {
 }
 
 func (a *claudeAgent) StartCommand(prompt, model string) string {
-	cmd := a.stack.launchPrefix(a.bin)
+	cmd := a.stack.launchPrefix(a.Kind(), a.bin)
 	if model != "" {
 		cmd += " --model " + shellQuote(model)
 	}
@@ -38,7 +38,7 @@ func (a *claudeAgent) StartCommand(prompt, model string) string {
 }
 
 func (a *claudeAgent) ResumeCommand(sessionID, model string) string {
-	cmd := a.stack.launchPrefix(a.bin)
+	cmd := a.stack.launchPrefix(a.Kind(), a.bin)
 	if model != "" {
 		cmd += " --model " + shellQuote(model)
 	}

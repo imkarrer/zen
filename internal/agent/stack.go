@@ -12,11 +12,18 @@ type Stack struct {
 	Dir string
 }
 
+// AgentEnv is the variable a stack launch exports with the agent kind
+// ("claude" or "codex"). A launcher that serves several harnesses reads it to
+// pick the one zen built the arguments for, and a session manager reads it
+// from the command to know which agent a launcher path stands for.
+const AgentEnv = "ZEN_AGENT"
+
 // launchPrefix returns the command word(s) that start the agent: bin for a
-// nil Stack, otherwise the stack launcher with its staging directory.
-func (s *Stack) launchPrefix(bin string) string {
+// nil Stack, otherwise the stack launcher preceded by its staging directory
+// and the agent kind.
+func (s *Stack) launchPrefix(kind Kind, bin string) string {
 	if s == nil || s.Launcher == "" {
 		return bin
 	}
-	return "AGENT_STACKS_DIR=" + shellQuote(s.Dir) + " " + shellQuote(s.Launcher)
+	return "AGENT_STACKS_DIR=" + shellQuote(s.Dir) + " " + AgentEnv + "=" + shellQuote(string(kind)) + " " + shellQuote(s.Launcher)
 }

@@ -275,7 +275,9 @@ With nothing set, zen launches `claude_bin` / `codex_bin` exactly as before. Whe
 
 The watch daemon resolves a stack itself when it launches a Slack task, so a bare name is looked up on the daemon's `PATH` and a relative path is resolved against the daemon's working directory, not your current shell's. `zen watch start` runs the daemon in your home directory with the environment of the shell that started it, and that `PATH` stays fixed until the daemon restarts. A value that works from your shell can therefore fail every Slack task. When the Slack watcher is on, set `stack` (and `repos.<name>.stack` for `slack.default_repo`) to an absolute path or a `~/...` path. If a Slack task's stack does not resolve, the daemon creates no worktree, logs the error, and DMs you the value, the key it came from, and a link to the thread, once per task and error.
 
-The model, prompt and `--resume <id>` arguments reach the stack unchanged. The stack runs in place of the agent binary, so the harness behind it must match `agent:`. zen builds the command in the configured agent's syntax and discovers sessions, token usage and the context file per agent, so a Claude Code stack under `agent: codex` gets Codex flags and resume never finds its sessions.
+The model, prompt and `--resume <id>` arguments reach the stack unchanged. The stack runs in place of the agent binary, so the harness behind it must match `agent:`. zen builds the command in the configured agent's syntax and discovers sessions, token usage and the context file per agent, so a Claude Code stack under `agent: codex` gets Codex flags and resume never finds its sessions. zen exports `ZEN_AGENT` (`claude` or `codex`) to the stack, so one launcher can serve both by starting the harness the variable names.
+
+With `terminal: agent-deck`, a session launched through a stack is still tracked as a Claude Code or Codex session, with its status and conversation ID. With `watch.review_sessions` on, the session the daemon registers for a review request launches through that repo's review stack as well. If the stack does not resolve, the daemon logs a warning, registers nothing, and tries again on the next poll.
 
 A stack stages its plugins in `./.agent-stacks/` in the current directory by default, which would land inside the worktree and make zen refuse to remove it. zen therefore exports `AGENT_STACKS_DIR=<zen home>/stacks/<worktree directory name>` (`~/.zen/stacks/` unless `ZEN_HOME` is set) so staging happens outside the worktree. zen deletes that directory when it removes the worktree, and a failure to delete it never fails the removal.
 
@@ -302,6 +304,56 @@ A stack stages its plugins in `./.agent-stacks/` in the current directory by def
 ```
 
 Build it with `nix build` and point zen at `result/bin/zen-review` (or a path under `/nix/store`).
+
+### Example: a global stack and a per-repo review stack with Flox
+
+A [Flox](https://flox.dev) environment that installs a harness and `agent-plugin-*` packages is a stack, and one environment can include another. That gives you one stack for every session and, for a repo whose reviews need more, a second stack that adds to the first.
+
+The global stack, in `~/stacks/global/.flox/env/manifest.toml`:
+
+```toml
+[include]
+environments = [{ remote = "flox/claude" }]   # claude-code and flox-agent
+
+[install]
+agent-plugin-slack.pkg-path = "agent-stacks/agent-plugin-slack"
+```
+
+The review stack for one repo, in `~/stacks/app-review/.flox/env/manifest.toml`:
+
+```toml
+[include]
+environments = [{ dir = "../global" }]        # everything in the global stack
+
+[install]
+agent-plugin-github.pkg-path = "agent-stacks/agent-plugin-github"
+```
+
+The launcher, saved as `~/stacks/launch` and linked into each stack directory (`ln -s ../launch ~/stacks/global/launch`), activates the environment it was called from:
+
+```sh
+#!/bin/sh
+set -eu
+stack_dir=$(cd "$(dirname "$0")" && pwd)
+case "${ZEN_AGENT:-claude}" in
+  claude) exec flox activate -m run -d "$stack_dir" -- claude "$@" ;;
+  *) exec flox activate -m run -d "$stack_dir" -- flox-agent launch "$ZEN_AGENT" -- "$@" ;;
+esac
+```
+
+Then every session uses the global stack, and reviews of `app` also get the GitHub plugin:
+
+```yaml
+stack: ~/stacks/global/launch
+
+repos:
+  app:
+    full_name: octo-sts/app
+    base_path: ~/git/repo-octo-sts-app
+    review_stack: ~/stacks/app-review/launch
+```
+
+`flox-agent` stages plugins under `AGENT_STACKS_DIR`, so they land in zen's stacks directory, not in the worktree.
 
 ## Terminal
 
@@ -340,7 +392,10 @@ tab. zen runs `agent-deck launch` with the same command it would type into a
 tab, so the session appears in agent-deck's TUI under the `zen` group, titled
 after the worktree directory. agent-deck recognises a leading `claude` or
 `codex` and tracks the session as that tool, keeping zen's model and prompt
-arguments; a launch through an env prefix runs as a shell session. Set
+arguments. A launch through an [agent stack](#agent-stacks) is tracked as
+that tool too: zen names the tool with `-c` and passes the whole command
+as agent-deck's `-wrapper`, which agent-deck runs in place of its own
+`claude` or `codex` command. Set
 `AGENTDECK_PROFILE` to pick the agent-deck profile. agent-deck allows one
 session per worktree: resuming replaces one whose process has exited and
 refuses to start a second agent beside a live one, printing the

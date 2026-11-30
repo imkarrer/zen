@@ -377,7 +377,10 @@ func TestReconcile_runsOnCreatedOnlyForNewWorktrees(t *testing.T) {
 	}
 	rec.renderContext = func(context.Context, string, int) (string, error) { return "context", nil }
 	var got []string
-	rec.OnCreated(func(p string) {
+	rec.OnCreated(func(repo, p string) {
+		if repo != "testrepo" {
+			t.Errorf("OnCreated repo = %q, want testrepo", repo)
+		}
 		if _, err := os.Stat(filepath.Join(p, "f")); err != nil {
 			t.Errorf("OnCreated ran before the worktree was checked out: %v", err)
 		}

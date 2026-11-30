@@ -208,7 +208,7 @@ func TestStackRefApply(t *testing.T) {
 
 	ref := &StackRef{Launcher: "/s/launch"}
 	got := ref.Apply(ag, "/w/app-pr-1")
-	want := "AGENT_STACKS_DIR='" + filepath.Join(zen, "stacks", "app-pr-1") + "' '/s/launch'"
+	want := "AGENT_STACKS_DIR='" + filepath.Join(zen, "stacks", "app-pr-1") + "' ZEN_AGENT='claude' '/s/launch'"
 	if cmd := got.StartCommand("", ""); cmd != want {
 		t.Errorf("StartCommand() = %q, want %q", cmd, want)
 	}

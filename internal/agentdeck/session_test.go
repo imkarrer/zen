@@ -227,6 +227,52 @@ func TestRegisterAddsWithoutStarting(t *testing.T) {
 	}
 }
 
+// An agent stack launch has no claude or codex binary for agent-deck to
+// recognise, so zen names the tool and hands the command over as the wrapper.
+func TestStackLaunchKeepsItsAgentTool(t *testing.T) {
+	const cmd = `AGENT_STACKS_DIR='/zen/stacks/repo-pr-7' ZEN_AGENT='claude' '/stacks/bin/review' '/review-pr'`
+	for _, verb := range []string{"launch", "add"} {
+		f := &fakeRun{t: t, replies: []string{launched}}
+		f.install()
+
+		var err error
+		if verb == "launch" {
+			err = OpenTab("/src/repo-pr-7", cmd)
+		} else {
+			_, err = Register("/src/repo-pr-7", cmd)
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", verb, err)
+		}
+		want := [][]string{{verb, "-title", "repo-pr-7", "-group", Group, "-no-parent", "-c", "claude", "-wrapper", cmd, "-json", "/src/repo-pr-7"}}
+		if !reflect.DeepEqual(f.calls, want) {
+			t.Errorf("%s: calls = %q, want %q", verb, f.calls, want)
+		}
+	}
+}
+
+func TestStackTool(t *testing.T) {
+	tests := []struct {
+		name, command, want string
+	}{
+		{"claude stack", `AGENT_STACKS_DIR='/d' ZEN_AGENT='claude' '/s/launch' '/review-pr'`, "claude"},
+		{"codex stack", `AGENT_STACKS_DIR='/d' ZEN_AGENT='codex' '/s/launch' resume 'id'`, "codex"},
+		{"quote in the staging directory", `AGENT_STACKS_DIR='/o'\''brien/d' ZEN_AGENT='claude' '/s/launch'`, "claude"},
+		{"bare agent binary", `claude --model opus '/review-pr'`, ""},
+		{"stack without the agent kind", `AGENT_STACKS_DIR='/d' '/s/launch'`, ""},
+		{"agent agent-deck has no tool for", `AGENT_STACKS_DIR='/d' ZEN_AGENT='aider' '/s/launch'`, ""},
+		{"the name only inside the prompt", `claude 'set ZEN_AGENT='\''claude'\'' first'`, ""},
+		{"the name after the launcher", `AGENT_STACKS_DIR='/d' '/s/launch' ZEN_AGENT='claude' `, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := stackTool(tt.command); got != tt.want {
+				t.Errorf("stackTool(%q) = %q, want %q", tt.command, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestRegisterKeepsExistingSession(t *testing.T) {
 	f := &fakeRun{t: t, replies: []string{exists}}
 	f.install()

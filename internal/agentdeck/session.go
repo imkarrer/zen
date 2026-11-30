@@ -5,8 +5,11 @@
 // zen hands over the same shell command it would type into a tab. agent-deck
 // recognises a leading claude or codex binary, registers the session as that
 // tool (so its status, conversation ID and send/output commands work), and
-// forwards the remaining arguments through a wrapper. Any other command, such
-// as an agent stack launcher with an env prefix, runs as a shell session.
+// forwards the remaining arguments through a wrapper. An agent stack launch
+// names its agent in a ZEN_AGENT assignment ahead of the launcher; zen
+// registers that session as the named tool too, with the whole command as
+// the wrapper agent-deck runs in place of its own claude or codex command.
+// Any other command runs as a shell session.
 package agentdeck
 
 import (
@@ -15,6 +18,7 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -222,8 +226,47 @@ func Forget(workDir string) (bool, error) {
 }
 
 // sessionArgs builds the add or launch argv for a zen session in workDir.
+//
+// An agent stack launch starts with env assignments and a launcher path, in
+// which agent-deck finds no claude or codex binary, so it would file the
+// session as a plain shell and lose the agent's status and conversation ID.
+// For such a command zen names the tool itself and passes the command as a
+// wrapper without a {command} placeholder, which agent-deck runs as it is.
 func sessionArgs(verb, workDir, command string) []string {
-	return []string{verb, "-title", filepath.Base(workDir), "-group", Group, "-no-parent", "-cmd", command, "-json", workDir}
+	args := []string{verb, "-title", filepath.Base(workDir), "-group", Group, "-no-parent"}
+	if tool := stackTool(command); tool != "" {
+		args = append(args, "-c", tool, "-wrapper", command)
+	} else {
+		args = append(args, "-cmd", command)
+	}
+	return append(args, "-json", workDir)
+}
+
+// envAssignment matches one leading NAME='value' word of a command, quoted
+// the way zen quotes it: single quotes, with an embedded quote as '\”.
+var envAssignment = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)='((?:[^']|'\\'')*)'\s+`)
+
+// stackTools are the agent kinds agent-deck has a tool for.
+var stackTools = map[string]bool{"claude": true, "codex": true}
+
+// stackTool returns the agent-deck tool for an agent stack launch: the value
+// of the ZEN_AGENT assignment among the env assignments that start command.
+// It returns "" for any other command, including a stack launch for an agent
+// agent-deck has no tool for.
+func stackTool(command string) string {
+	for {
+		m := envAssignment.FindStringSubmatch(command)
+		if m == nil {
+			return ""
+		}
+		if m[1] == "ZEN_AGENT" {
+			if stackTools[m[2]] {
+				return m[2]
+			}
+			return ""
+		}
+		command = command[len(m[0]):]
+	}
 }
 
 // Register adds an agent-deck session for workDir that runs command once

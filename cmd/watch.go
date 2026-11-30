@@ -283,7 +283,7 @@ func watchDaemon() error {
 	slackQueue := inmem.NewWorkQueue(10)
 	setupRec := reconciler.NewSetupReconciler(cfg)
 	cleanupRec := reconciler.NewCleanupReconciler(cfg)
-	setupRec.OnCreated(func(path string) { registerReviewSession(path) })
+	setupRec.OnCreated(func(repo, path string) { registerReviewSession(repo, path) })
 	cleanupRec.OnRemoved(forgetReviewSession)
 
 	st := loadCheckState()
@@ -497,7 +497,7 @@ func pollOnce(ctx context.Context, st *reconciler.PollMemory, queue workqueue.In
 		}
 
 		if exists {
-			syncReviewSession(st, key, wt.Resolve(cfg, short, wt.PRName(short, pr.Number)))
+			syncReviewSession(st, key, short, wt.Resolve(cfg, short, wt.PRName(short, pr.Number)))
 		}
 
 		if reconciler.ShouldNotifyNew(st.NotifiedNew[key], exists) {
@@ -728,26 +728,34 @@ func rotateLogIfNeeded() {
 // gets its session this way; one the daemon creates is registered by the
 // setup hook and recorded here on the next poll. A session deleted in
 // agent-deck after that is not registered again.
-func syncReviewSession(st *reconciler.PollMemory, key, worktreePath string) {
+func syncReviewSession(st *reconciler.PollMemory, key, repo, worktreePath string) {
 	if st.Sessions[key] {
 		return
 	}
-	if registerReviewSession(worktreePath) {
+	if registerReviewSession(repo, worktreePath) {
 		st.Sessions[key] = true
 	}
 }
 
 // registerReviewSession adds an unstarted agent-deck session for a review
-// worktree, running the command `zen review` would launch. It reports whether
-// the worktree now has a session, added or already there. Gated on
-// watch.review_sessions, read at call time so a config reload takes effect.
-func registerReviewSession(worktreePath string) bool {
+// worktree in repo, running the command `zen review` would launch, through
+// the repo's review stack when one is configured. It reports whether the
+// worktree now has a session, added or already there. A stack that does not
+// resolve registers nothing, so the next poll tries again once the config or
+// the launcher is fixed. Gated on watch.review_sessions, read at call time so
+// a config reload takes effect.
+func registerReviewSession(repo, worktreePath string) bool {
 	if !cfg.Watch.ReviewSessions {
+		return false
+	}
+	stack, err := cfg.ResolveStack(config.ReviewStack, repo, "")
+	if err != nil {
+		fmt.Printf("[%s] Warning: no agent-deck session for %s: %v\n", time.Now().Format(time.RFC3339), worktreePath, err)
 		return false
 	}
 	ag := cfg.NewAgent("")
 	ensureReviewPrompt(ag)
-	command := ag.StartCommand(ag.ReviewPrompt(worktreePath), "")
+	command := stack.Apply(ag, worktreePath).StartCommand(ag.ReviewPrompt(worktreePath), "")
 	added, err := agentdeck.Register(worktreePath, command)
 	if err != nil {
 		fmt.Printf("[%s] Warning: agent-deck session for %s: %v\n", time.Now().Format(time.RFC3339), worktreePath, err)

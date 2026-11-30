@@ -36,12 +36,12 @@ type SetupReconciler struct {
 	renderContext func(ctx context.Context, fullRepo string, prNumber int) (string, error)
 
 	// onCreated, when set, runs after a new review worktree is ready.
-	onCreated func(worktreePath string)
+	onCreated func(repo, worktreePath string)
 }
 
 // OnCreated sets a hook run after the daemon creates a review worktree and
-// injects its context. It is not run for refreshes of existing worktrees.
-func (r *SetupReconciler) OnCreated(fn func(worktreePath string)) {
+// injects its context. It receives the repo's short name and the worktree. It is not run for refreshes of existing worktrees.
+func (r *SetupReconciler) OnCreated(fn func(repo, worktreePath string)) {
 	r.onCreated = fn
 }
 
@@ -154,7 +154,7 @@ func (r *SetupReconciler) Reconcile(ctx context.Context, key string, _ workqueue
 			logf("Warning: notification failed for %s: %v", label, err)
 		}
 		if r.onCreated != nil {
-			r.onCreated(worktreePath)
+			r.onCreated(repo, worktreePath)
 		}
 		logf("Setup complete for %s (worktree: %s)", label, worktreePath)
 	case outcome == review.SyncUpdated:
