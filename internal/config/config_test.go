@@ -617,6 +617,9 @@ func TestEquivalent(t *testing.T) {
 		{"different authors", base + "authors: [alice]\n", false},
 		{"different repo", "repos:\n  a:\n    full_name: o/b\n    base_path: /p\nterminal: tmux\n", false},
 		{"digest enabled", base + "watch:\n  digest_interval: 2h\n", false},
+		{"empty watch_authors", "repos:\n  a:\n    full_name: o/a\n    base_path: /p\n    watch_authors: []\nterminal: tmux\n", true},
+		{"different watch_authors", "repos:\n  a:\n    full_name: o/a\n    base_path: /p\n    watch_authors: [bob]\nterminal: tmux\n", false},
+		{"waiting alerts off", base + "watch:\n  waiting_alerts: \"off\"\n", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

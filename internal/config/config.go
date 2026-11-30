@@ -412,6 +412,15 @@ func (c *Config) effective() Config {
 	if len(e.Authors) == 0 {
 		e.Authors = nil
 	}
+	if len(c.Repos) > 0 {
+		e.Repos = make(map[string]RepoConfig, len(c.Repos))
+		for name, repo := range c.Repos {
+			if len(repo.WatchAuthors) == 0 {
+				repo.WatchAuthors = nil
+			}
+			e.Repos[name] = repo
+		}
+	}
 
 	w := c.Watch
 	digest := ""
@@ -426,6 +435,8 @@ func (c *Config) effective() Config {
 		Concurrency:         w.GetConcurrency(),
 		MaxRetries:          w.GetMaxRetries(),
 		DigestInterval:      digest,
+		ReviewSessions:      w.ReviewSessions,
+		WaitingAlerts:       w.WaitingAlerts,
 		// CleanupAfterDays is deprecated and read by nothing.
 	}
 
