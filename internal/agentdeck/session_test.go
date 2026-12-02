@@ -257,6 +257,7 @@ func TestStackTool(t *testing.T) {
 	}{
 		{"claude stack", `AGENT_STACKS_DIR='/d' ZEN_AGENT='claude' '/s/launch' '/review-pr'`, "claude"},
 		{"codex stack", `AGENT_STACKS_DIR='/d' ZEN_AGENT='codex' '/s/launch' resume 'id'`, "codex"},
+		{"stack command with arguments", `AGENT_STACKS_DIR='/d' ZEN_AGENT='codex' '/bin/flox' 'activate' '-d' '/s/review' '--' 'codex' resume 'id'`, "codex"},
 		{"quote in the staging directory", `AGENT_STACKS_DIR='/o'\''brien/d' ZEN_AGENT='claude' '/s/launch'`, "claude"},
 		{"bare agent binary", `claude --model opus '/review-pr'`, ""},
 		{"stack without the agent kind", `AGENT_STACKS_DIR='/d' '/s/launch'`, ""},
