@@ -186,7 +186,13 @@ func (r *SlackReconciler) Reconcile(ctx context.Context, key string, _ workqueue
 		}
 	}
 
-	ag := stack.Apply(r.cfg.NewAgent(""), worktreePath)
+	// A repository's plugins that cannot be read are left out, not fatal: the
+	// task still gets the user's own stack.
+	plugins, err := r.cfg.RepoPlugins(repo)
+	if err != nil {
+		logf("Warning: %s: repository plugins not loaded: %v", key, err)
+	}
+	ag := stack.Apply(r.cfg.NewAgent("").WithPlugins(plugins.Dirs()), worktreePath)
 	launchCmd := ag.StartCommand(renderSlackPrompt(permalink, messages), "")
 	term, err := terminal.NewTerminal(r.cfg.GetTerminal())
 	if err != nil {

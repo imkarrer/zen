@@ -231,8 +231,8 @@ type RepoConfig struct {
 	Stack       string `yaml:"stack"`        // overrides the top-level stack for this repo
 	ReviewStack string `yaml:"review_stack"` // overrides stack for PR reviews in this repo
 	// RepoStack names a commit in the repo's main clone, such as origin/main.
-	// When set, zen uses the stack the repository names for itself in
-	// .config/zen/stack.yaml at that commit, after the two keys above.
+	// When set, zen adds the plugins the repository names in
+	// .config/zen/stack.yaml at that commit to the sessions it starts there.
 	RepoStack string `yaml:"repo_stack"`
 	// WorktreeLayout overrides the global worktree_layout for this repo.
 	// Empty means inherit. Useful where nesting is wrong for reasons zen

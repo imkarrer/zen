@@ -47,6 +47,10 @@ func (a *codexAgent) WithStack(st *Stack) Agent {
 	return &c
 }
 
+// WithPlugins changes nothing: Codex has no flag that adds a plugin
+// directory for one session.
+func (a *codexAgent) WithPlugins([]string) Agent { return a }
+
 func (a *codexAgent) StartCommand(prompt, model string) string {
 	cmd := a.stack.launchPrefix(a.Kind(), a.bin)
 	if model != "" {

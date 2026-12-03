@@ -11,36 +11,67 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// RepoStackFile is where a repository names the stacks its sessions should
-// launch through, relative to the repository root.
+// RepoStackFile is where a repository names what it adds to the sessions
+// zen starts in it, relative to the repository root.
 const RepoStackFile = ".config/zen/stack.yaml"
 
 // repoStackDir is the directory of a repository that a snapshot holds: the
-// stack file and anything beside it that its commands refer to.
+// stack file and the plugins it names.
 // It is not .zen, which zen keeps for its own untracked files in a worktree.
 const repoStackDir = ".config/zen"
 
 // repoStackFile is the content of RepoStackFile.
 type repoStackFile struct {
-	Stack       string `yaml:"stack"`
-	ReviewStack string `yaml:"review_stack"`
+	// Plugins are directories under .config/zen, each written "./...".
+	Plugins []string `yaml:"plugins"`
 }
 
-// repoStack is a stack a repository names for itself, read at one commit.
-type repoStack struct {
-	value  string // the command, with "./" words made absolute
-	source string // for messages, e.g. ".config/zen/stack.yaml review_stack at origin/main (1a2b3c4)"
+// RepoPlugins are the agent plugins a repository adds to its sessions, read
+// at one commit. A nil *RepoPlugins adds nothing.
+type RepoPlugins struct {
+	dirs   []string
+	source string
 }
 
-// repoStackFor returns the stack repo names for itself, or nil when the user
-// has not set repos.<repo>.repo_stack or the repository names none for mode.
+// Dirs returns the plugin directories, as absolute paths outside any
+// worktree.
+func (p *RepoPlugins) Dirs() []string {
+	if p == nil {
+		return nil
+	}
+	return p.dirs
+}
+
+// Source says where the plugins were read, for messages: the file, the
+// commit the user named, and the commit that resolved to.
+func (p *RepoPlugins) Source() string {
+	if p == nil {
+		return ""
+	}
+	return p.source
+}
+
+// Names returns each plugin directory's base name.
+func (p *RepoPlugins) Names() []string {
+	var names []string
+	for _, d := range p.Dirs() {
+		names = append(names, filepath.Base(d))
+	}
+	return names
+}
+
+// RepoPlugins returns the plugins repo adds to its sessions, or nil when the
+// user has not set repos.<repo>.repo_stack or the repository names none.
 //
-// The file is read from the commit that repo_stack names in the repository's
-// main clone, never from a worktree, so a pull request cannot change the
-// command its own review runs. The repository's .config/zen directory at that commit
-// is copied under zen's home, and a word of the command that starts with "./"
-// is resolved against that copy.
-func (c *Config) repoStackFor(mode StackMode, repo string) (*repoStack, error) {
+// A plugin can carry hooks, which run on the user's machine, so the file is
+// read from the commit that repo_stack names in the repository's main clone
+// and never from a worktree: a pull request cannot change what its own
+// review loads. The repository's .config/zen directory at that commit is
+// copied under zen's home and the plugins are used from that copy.
+//
+// The plugins are added to whatever the session launches through. They never
+// replace the user's own stack.
+func (c *Config) RepoPlugins(repo string) (*RepoPlugins, error) {
 	rc, ok := c.Repos[repo]
 	ref := strings.TrimSpace(rc.RepoStack)
 	if !ok || ref == "" {
@@ -58,35 +89,35 @@ func (c *Config) repoStackFor(mode StackMode, repo string) (*repoStack, error) {
 		// The repository has no stack file at that commit.
 		return nil, nil
 	}
-	var file repoStackFile
-	if err := yaml.Unmarshal([]byte(raw), &file); err != nil {
-		return nil, fmt.Errorf("%s at %s: %w", RepoStackFile, ref, err)
-	}
+	source := fmt.Sprintf("%s at %s (%s)", RepoStackFile, ref, sha[:7])
 
-	value, name := strings.TrimSpace(file.Stack), "stack"
-	if mode == ReviewStack && strings.TrimSpace(file.ReviewStack) != "" {
-		value, name = strings.TrimSpace(file.ReviewStack), "review_stack"
+	var file repoStackFile
+	dec := yaml.NewDecoder(strings.NewReader(raw))
+	dec.KnownFields(true)
+	if err := dec.Decode(&file); err != nil && err.Error() != "EOF" {
+		return nil, fmt.Errorf("%s: %w", source, err)
 	}
-	if value == "" {
+	if len(file.Plugins) == 0 {
 		return nil, nil
 	}
-	source := fmt.Sprintf("%s %s at %s (%s)", RepoStackFile, name, ref, sha[:7])
 
 	root, err := snapshotRepoStack(clone, repo, sha)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", source, err)
 	}
-	words, err := splitWords(value)
-	if err != nil {
-		return nil, &StackError{Value: value, Source: source, Err: err}
-	}
-	for i, w := range words {
-		if strings.HasPrefix(w, "./") {
-			w = filepath.Join(root, w)
+	plugins := &RepoPlugins{source: source}
+	for _, entry := range file.Plugins {
+		rel := filepath.Clean(strings.TrimSpace(entry))
+		if !strings.HasPrefix(strings.TrimSpace(entry), "./") || !strings.HasPrefix(rel, repoStackDir+string(filepath.Separator)) {
+			return nil, fmt.Errorf("%s: plugin %q must be a directory under ./%s/", source, entry, repoStackDir)
 		}
-		words[i] = quoteWord(w)
+		dir := filepath.Join(root, rel)
+		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+			return nil, fmt.Errorf("%s: plugin %q is not a directory at that commit", source, entry)
+		}
+		plugins.dirs = append(plugins.dirs, dir)
 	}
-	return &repoStack{value: strings.Join(words, " "), source: source}, nil
+	return plugins, nil
 }
 
 // snapshotRepoStack copies the repository's .config/zen directory at sha to
@@ -132,14 +163,6 @@ func snapshotRepoStack(clone, repo, sha string) (string, error) {
 		return "", err
 	}
 	return root, nil
-}
-
-// quoteWord writes w so that splitWords reads it back as one word.
-func quoteWord(w string) string {
-	if w != "" && !strings.ContainsAny(w, " \t\n'\"\\") {
-		return w
-	}
-	return "'" + strings.ReplaceAll(w, "'", `'\''`) + "'"
 }
 
 // gitOutput runs git in dir and returns its trimmed standard output.

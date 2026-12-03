@@ -98,20 +98,31 @@ func stackModeFor(t worktree.Type) config.StackMode {
 func printStack(ref *config.StackRef) {
 	if ref != nil {
 		fmt.Printf("Stack: %s\n", ui.CyanText(ref.Value))
-		if note := stackOrigin(ref); note != "" {
-			fmt.Printf("       %s\n", note)
-		}
 	}
 }
 
-// stackOrigin says where a stack the repository named for itself was read,
-// so the user sees that the command is the repository's and at which commit.
-// It is empty for a stack from the user's own config or the --stack flag.
-func stackOrigin(ref *config.StackRef) string {
-	if ref == nil || !strings.HasPrefix(ref.Source, config.RepoStackFile) {
-		return ""
+// printRepoPlugins reports the plugins the repository adds to the session,
+// if any, and where they were read.
+func printRepoPlugins(plugins *config.RepoPlugins, ag agent.Agent) {
+	for _, line := range repoPluginsLines(plugins, ag) {
+		fmt.Println(line)
 	}
-	return "named by the repository: " + ref.Source
+}
+
+// repoPluginsLines says which plugins the repository adds, at which commit,
+// and whether the agent can load them.
+func repoPluginsLines(plugins *config.RepoPlugins, ag agent.Agent) []string {
+	if len(plugins.Dirs()) == 0 {
+		return nil
+	}
+	lines := []string{
+		fmt.Sprintf("Plugins: %s", ui.CyanText(strings.Join(plugins.Names(), ", "))),
+		"         added by the repository: " + plugins.Source(),
+	}
+	if ag.Kind() != agent.Claude {
+		lines = append(lines, fmt.Sprintf("         not loaded: %s takes no plugin directory for one session", ag.Kind()))
+	}
+	return lines
 }
 
 // hasAgentSession reports whether the agent has any session for the worktree.

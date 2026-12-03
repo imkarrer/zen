@@ -127,6 +127,10 @@ func runReview(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	plugins, err := cfg.RepoPlugins(reviewRepo)
+	if err != nil {
+		return err
+	}
 
 	// Create worktree using shared logic
 	result, err := review.CreateWorktree(ctx, cfg, ag, reviewRepo, prNumber, ui.LogInfo, confirmResetWorktree)
@@ -155,7 +159,9 @@ func runReview(cmd *cobra.Command, args []string) error {
 	ensureReviewPrompt(ag)
 
 	printStack(stack)
-	launchCmd := stack.Apply(ag, result.WorktreePath).StartCommand(ag.ReviewPrompt(result.WorktreePath), reviewModel)
+
+	printRepoPlugins(plugins, ag)
+	launchCmd := stack.Apply(ag.WithPlugins(plugins.Dirs()), result.WorktreePath).StartCommand(ag.ReviewPrompt(result.WorktreePath), reviewModel)
 
 	if reviewNoITerm {
 		fmt.Println()

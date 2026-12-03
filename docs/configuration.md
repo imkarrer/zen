@@ -279,10 +279,10 @@ The first value set wins, highest first:
 
 | Session | Precedence |
 |---------|------------|
-| PR review | `--stack`, `repos.<name>.review_stack`, `repos.<name>.stack`, the repository's own stack, `review_stack`, `stack` |
-| Feature work (including Slack tasks) | `--stack`, `repos.<name>.stack`, the repository's own stack, `stack` |
+| PR review | `--stack`, `repos.<name>.review_stack`, `repos.<name>.stack`, `review_stack`, `stack` |
+| Feature work (including Slack tasks) | `--stack`, `repos.<name>.stack`, `stack` |
 
-The repository's own stack applies only when `repos.<name>.repo_stack` is set; see [A stack the repository names](#a-stack-the-repository-names).
+A repository can add plugins to whichever stack wins; see [Plugins a repository adds](#plugins-a-repository-adds).
 
 With nothing set, zen launches `claude_bin` / `codex_bin` exactly as before. When a stack is used, `zen review` and `zen work` print a `Stack: <value>` line. A value whose executable does not exist, is not executable, or is not on `PATH`, or whose quotes do not close, fails the command before any worktree or terminal tab is created, naming the value and the flag or key it came from.
 
@@ -296,16 +296,16 @@ A stack stages its plugins in `./.agent-stacks/` in the current directory by def
 
 `claude_bin` and `codex_bin` keep their meaning: zen still uses them for everything that is not launching a session, such as session migration through `codex app-server`.
 
-### A stack the repository names
+### Plugins a repository adds
 
-A repository can name the stack its sessions launch through, so each person who works on it need not configure one. It commits `.config/zen/stack.yaml`:
+The stack is yours: it decides which agent runs and which plugins every session gets. A repository can add plugins of its own to the sessions zen starts in it, such as its coding conventions, without replacing anything of yours. It commits the plugins under `.config/zen/` and lists them in `.config/zen/stack.yaml`:
 
 ```yaml
-review_stack: flox activate -d ./.config/zen/review-stack -- flox-agent launch {agent} --
-stack: ./.config/zen/launch          # optional: feature work, and reviews when review_stack is unset
+plugins:
+  - ./.config/zen/plugins/conventions
 ```
 
-Each value is a stack as described above. A word that starts with `./` is a path from the repository root, so the repository can ship the stack itself beside the file.
+Each entry is a plugin directory under `.config/zen/`, written from the repository root. The file takes no other key: a repository cannot name a command or a stack.
 
 zen ignores the file until you opt in for that repository, by naming the commit to read it from:
 
@@ -317,16 +317,17 @@ repos:
     repo_stack: origin/main
 ```
 
-A stack is a command zen runs on your machine before the agent starts, so the file is never read from a pull request's branch: a pull request that edits `.config/zen/` does not change the command its own review runs. zen reads the file from the commit `repo_stack` names in the repository's main clone (`<base_path>/<name>`), copies the repository's `.config/zen/` directory at that commit to `<zen home>/repo-stacks/<name>/<commit>/`, and resolves `./` words against that copy. `repo_stack` is any commit git can resolve there: a remote branch such as `origin/main`, a tag, or a full hash to pin one version. With a branch, the stack changes when you fetch.
+A plugin can carry hooks, which run on your machine, so the file is never read from a pull request's branch: a pull request that edits `.config/zen/` does not change what its own review loads. zen reads the file from the commit `repo_stack` names in the repository's main clone (`<base_path>/<name>`), copies the repository's `.config/zen/` directory at that commit to `<zen home>/repo-stacks/<name>/<commit>/`, and loads the plugins from that copy. `repo_stack` is any commit git can resolve there: a remote branch such as `origin/main`, a tag, or a full hash to pin one version. With a branch, the plugins change when you fetch.
 
-Your own `repos.<name>.review_stack` and `repos.<name>.stack` still win, and `--stack` beats everything. A repository's stack replaces your top-level `stack` for that repository; the two are not combined. When the repository's stack is used, zen prints where it was read under the `Stack:` line:
+zen passes each plugin to Claude Code with `--plugin-dir`, after the stack's own words, so the session has your stack's plugins and the repository's. It works with no stack as well. Codex has no flag that adds a plugin directory for one session, so under `agent: codex` the plugins are not loaded and zen says so. `zen review`, `zen review resume` and `zen work` print what was added:
 
 ```
-Stack: flox activate -d /Users/me/.zen/repo-stacks/app/1a2b3c4.../.config/zen/review-stack -- flox-agent launch {agent} --
-       named by the repository: .config/zen/stack.yaml review_stack at origin/main (1a2b3c4)
+Stack: flox-agent launch --stack ~/stacks/global {agent} --
+Plugins: conventions
+         added by the repository: .config/zen/stack.yaml at origin/main (1a2b3c4)
 ```
 
-A `repo_stack` that is not a commit, a file that is not valid YAML, and a command whose executable is missing each fail the command before any worktree is created. A commit with no `.config/zen/stack.yaml`, or one that names no stack for the session, falls through to your top-level keys. zen does not remove copies of earlier commits.
+A `repo_stack` that is not a commit, a file that is not valid YAML or holds another key, and an entry that is not a directory under `.config/zen/` at that commit each fail the command before any worktree is created. A commit with no `.config/zen/stack.yaml`, or one that lists no plugins, adds nothing. zen does not remove copies of earlier commits.
 
 ### Example: a Nix stack
 

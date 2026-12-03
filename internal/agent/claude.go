@@ -13,8 +13,9 @@ import (
 // parsing delegate to the internal/session package, which implements Claude's
 // per-project ~/.claude/projects/<encoded-path>/*.jsonl layout.
 type claudeAgent struct {
-	bin   string
-	stack *Stack
+	bin     string
+	stack   *Stack
+	plugins []string
 }
 
 func (a *claudeAgent) Kind() Kind  { return Claude }
@@ -26,8 +27,25 @@ func (a *claudeAgent) WithStack(st *Stack) Agent {
 	return &c
 }
 
-func (a *claudeAgent) StartCommand(prompt, model string) string {
+// WithPlugins adds each directory with Claude Code's --plugin-dir, which it
+// accepts any number of times and on top of the ones a stack passes.
+func (a *claudeAgent) WithPlugins(dirs []string) Agent {
+	c := *a
+	c.plugins = append([]string(nil), dirs...)
+	return &c
+}
+
+// prefix is the stack's launch prefix followed by the extra plugins.
+func (a *claudeAgent) prefix() string {
 	cmd := a.stack.launchPrefix(a.Kind(), a.bin)
+	for _, dir := range a.plugins {
+		cmd += " --plugin-dir " + shellQuote(dir)
+	}
+	return cmd
+}
+
+func (a *claudeAgent) StartCommand(prompt, model string) string {
+	cmd := a.prefix()
 	if model != "" {
 		cmd += " --model " + shellQuote(model)
 	}
@@ -38,7 +56,7 @@ func (a *claudeAgent) StartCommand(prompt, model string) string {
 }
 
 func (a *claudeAgent) ResumeCommand(sessionID, model string) string {
-	cmd := a.stack.launchPrefix(a.Kind(), a.bin)
+	cmd := a.prefix()
 	if model != "" {
 		cmd += " --model " + shellQuote(model)
 	}

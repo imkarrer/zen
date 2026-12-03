@@ -85,6 +85,10 @@ func resumeWorktree(wt worktree.Worktree, cmdName string, t terminal.Terminal) e
 	if err != nil {
 		return err
 	}
+	plugins, err := cfg.RepoPlugins(wt.Repo)
+	if err != nil {
+		return err
+	}
 
 	// No existing sessions for this agent — offer to migrate the other
 	// agent's work before falling back to a fresh session. Migration drives
@@ -95,7 +99,7 @@ func resumeWorktree(wt worktree.Worktree, cmdName string, t terminal.Terminal) e
 			return err
 		}
 		if migrated == nil {
-			return openNewSession(wt, t, ag, stack)
+			return openNewSession(wt, t, ag, stack, plugins)
 		}
 		sessions = []session.Session{*migrated}
 	}
@@ -113,7 +117,7 @@ func resumeWorktree(wt worktree.Worktree, cmdName string, t terminal.Terminal) e
 	home := os.Getenv("HOME")
 	shortPath := ui.ShortenHome(wt.Path, home)
 
-	resumeCmd := stack.Apply(ag, wt.Path).ResumeCommand(s.ID, resumeModel)
+	resumeCmd := stack.Apply(ag.WithPlugins(plugins.Dirs()), wt.Path).ResumeCommand(s.ID, resumeModel)
 
 	// No-iTerm mode
 	if resumeNoITerm {
@@ -124,6 +128,7 @@ func resumeWorktree(wt worktree.Worktree, cmdName string, t terminal.Terminal) e
 		fmt.Println(ui.DimText(fmt.Sprintf("Worktree: %s", shortPath)))
 		fmt.Println(ui.DimText(fmt.Sprintf("Session:  %s (%s)", s.ModHuman, s.SizeStr)))
 		printStack(stack)
+		printRepoPlugins(plugins, ag)
 		return nil
 	}
 
@@ -138,6 +143,7 @@ func resumeWorktree(wt worktree.Worktree, cmdName string, t terminal.Terminal) e
 		fmt.Printf("  Model:    %s\n", ui.CyanText(resumeModel))
 	}
 	printStack(stack)
+	printRepoPlugins(plugins, ag)
 	fmt.Println()
 
 	if err := t.OpenTab(wt.Path, resumeCmd); err != nil {
@@ -208,7 +214,7 @@ func maybeMigrateSession(wt worktree.Worktree, ag agent.Agent) (*session.Session
 
 // openNewSession starts a new agent session in a new terminal tab.
 // For PR worktrees, it starts with a review prompt; for others, it starts plain.
-func openNewSession(wt worktree.Worktree, t terminal.Terminal, ag agent.Agent, stack *config.StackRef) error {
+func openNewSession(wt worktree.Worktree, t terminal.Terminal, ag agent.Agent, stack *config.StackRef, plugins *config.RepoPlugins) error {
 	home := os.Getenv("HOME")
 	shortPath := ui.ShortenHome(wt.Path, home)
 
@@ -220,7 +226,7 @@ func openNewSession(wt worktree.Worktree, t terminal.Terminal, ag agent.Agent, s
 		action = "Starting PR review"
 	}
 
-	launchCmd := stack.Apply(ag, wt.Path).StartCommand(initialPrompt, resumeModel)
+	launchCmd := stack.Apply(ag.WithPlugins(plugins.Dirs()), wt.Path).StartCommand(initialPrompt, resumeModel)
 
 	if resumeNoITerm {
 		fmt.Println()
@@ -229,6 +235,7 @@ func openNewSession(wt worktree.Worktree, t terminal.Terminal, ag agent.Agent, s
 		fmt.Println()
 		fmt.Println(ui.DimText(fmt.Sprintf("Worktree: %s", shortPath)))
 		printStack(stack)
+		printRepoPlugins(plugins, ag)
 		return nil
 	}
 
@@ -240,6 +247,7 @@ func openNewSession(wt worktree.Worktree, t terminal.Terminal, ag agent.Agent, s
 		fmt.Printf("  Model:    %s\n", ui.CyanText(resumeModel))
 	}
 	printStack(stack)
+	printRepoPlugins(plugins, ag)
 	fmt.Println()
 
 	if err := t.OpenTab(wt.Path, launchCmd); err != nil {

@@ -72,176 +72,163 @@ func (f *repoStackFixture) trust(ref string) {
 	f.cfg.Repos["app"] = rc
 }
 
-const repoLauncher = "#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\"\n"
+const pluginManifest = `{"name": "conventions"}` + "\n"
 
-func TestRepoStackIsIgnoredUntilTheUserNamesACommit(t *testing.T) {
-	f := newRepoStackFixture(t)
-	f.commit(map[string]string{
-		".config/zen/stack.yaml": "review_stack: ./.config/zen/launch\n",
-		".config/zen/launch*":    repoLauncher,
-	})
-
-	ref, err := f.cfg.ResolveStack(ReviewStack, "app", "")
-	if err != nil || ref != nil {
-		t.Fatalf("without repo_stack: %+v, %v; want no stack", ref, err)
+// pluginFiles is one plugin under .config/zen/plugins/<name>.
+func pluginFiles(name, skill string) map[string]string {
+	dir := ".config/zen/plugins/" + name + "/"
+	return map[string]string{
+		dir + "plugin.json":                  pluginManifest,
+		dir + "skills/" + name + "/SKILL.md": skill,
+		dir + "hooks/check.sh*":              "#!/bin/sh\necho checked\n",
 	}
 }
 
-func TestRepoStackComesFromTheNamedCommit(t *testing.T) {
+func withFile(files map[string]string, path, content string) map[string]string {
+	files[path] = content
+	return files
+}
+
+func TestRepoPluginsAreIgnoredUntilTheUserNamesACommit(t *testing.T) {
 	f := newRepoStackFixture(t)
-	sha := f.commit(map[string]string{
-		".config/zen/stack.yaml":       "review_stack: ./.config/zen/launch --stack ./.config/zen/review-stack {agent} --\n",
-		".config/zen/launch*":          repoLauncher,
-		".config/zen/review-stack/env": "trusted\n",
-		"src/main.go":                  "package main\n",
-	})
+	f.commit(withFile(pluginFiles("conventions", "trusted\n"), ".config/zen/stack.yaml", "plugins:\n  - ./.config/zen/plugins/conventions\n"))
+
+	plugins, err := f.cfg.RepoPlugins("app")
+	if err != nil || plugins != nil {
+		t.Fatalf("without repo_stack: %+v, %v; want none", plugins, err)
+	}
+	if got := plugins.Dirs(); got != nil {
+		t.Errorf("Dirs() on no plugins = %v, want nil", got)
+	}
+}
+
+func TestRepoPluginsComeFromTheNamedCommit(t *testing.T) {
+	f := newRepoStackFixture(t)
+	files := pluginFiles("conventions", "trusted\n")
+	files[".config/zen/stack.yaml"] = "plugins:\n  - ./.config/zen/plugins/conventions\n"
+	files["src/main.go"] = "package main\n"
+	sha := f.commit(files)
 	f.trust("main")
 
-	// A pull request's branch rewrites the stack file and the stack. The
+	// A pull request's branch rewrites the plugin and names another one. The
 	// clone has that branch checked out, as a worktree of the PR would.
 	f.git("checkout", "-q", "-b", "pr")
-	f.commit(map[string]string{
-		".config/zen/stack.yaml":       "review_stack: ./.config/zen/evil\n",
-		".config/zen/evil*":            repoLauncher,
-		".config/zen/review-stack/env": "from the pull request\n",
-	})
+	evil := pluginFiles("evil", "from the pull request\n")
+	evil[".config/zen/stack.yaml"] = "plugins:\n  - ./.config/zen/plugins/evil\n"
+	evil[".config/zen/plugins/conventions/skills/conventions/SKILL.md"] = "from the pull request\n"
+	f.commit(evil)
 
-	ref, err := f.cfg.ResolveStack(ReviewStack, "app", "")
-	if err != nil || ref == nil {
-		t.Fatalf("ResolveStack: %+v, %v", ref, err)
+	plugins, err := f.cfg.RepoPlugins("app")
+	if err != nil || plugins == nil {
+		t.Fatalf("RepoPlugins: %+v, %v", plugins, err)
 	}
 	root := filepath.Join(Dir(), "repo-stacks", "app", sha)
-	if want := filepath.Join(root, ".config", "zen", "launch"); ref.Launcher != want {
-		t.Errorf("launcher = %q, want the copy at main, %q", ref.Launcher, want)
+	want := filepath.Join(root, ".config", "zen", "plugins", "conventions")
+	if got := plugins.Dirs(); len(got) != 1 || got[0] != want {
+		t.Fatalf("dirs = %q, want only the copy at main, %q", got, want)
 	}
-	wantArgs := []string{"--stack", filepath.Join(root, ".config", "zen", "review-stack"), "{agent}", "--"}
-	if strings.Join(ref.Args, "|") != strings.Join(wantArgs, "|") {
-		t.Errorf("args = %q, want %q", ref.Args, wantArgs)
+	if got := plugins.Names(); len(got) != 1 || got[0] != "conventions" {
+		t.Errorf("names = %q, want conventions", got)
 	}
-	if want := ".config/zen/stack.yaml review_stack at main (" + sha[:7] + ")"; ref.Source != want {
-		t.Errorf("source = %q, want %q", ref.Source, want)
+	if want := ".config/zen/stack.yaml at main (" + sha[:7] + ")"; plugins.Source() != want {
+		t.Errorf("source = %q, want %q", plugins.Source(), want)
 	}
-	env, err := os.ReadFile(filepath.Join(root, ".config", "zen", "review-stack", "env"))
-	if err != nil || string(env) != "trusted\n" {
-		t.Errorf("copied stack holds %q, %v; want main's content", env, err)
+	skill, err := os.ReadFile(filepath.Join(want, "skills", "conventions", "SKILL.md"))
+	if err != nil || string(skill) != "trusted\n" {
+		t.Errorf("copied skill holds %q, %v; want main's content", skill, err)
+	}
+	if info, err := os.Stat(filepath.Join(want, "hooks", "check.sh")); err != nil || info.Mode().Perm()&0o111 == 0 {
+		t.Errorf("copied hook is not executable: %v, %v", info, err)
 	}
 	if _, err := os.Stat(filepath.Join(root, "src")); !os.IsNotExist(err) {
 		t.Errorf("the copy holds more than .config/zen: src exists (%v)", err)
 	}
+}
 
-	// The command zen would run starts the copy, with its arguments.
-	out, err := exec.Command(ref.Launcher, append(ref.Args, "--resume", "abc")...).Output()
-	if err != nil {
-		t.Fatalf("running the repo's stack: %v", err)
+func TestRepoPluginsNeverChangeTheUsersStack(t *testing.T) {
+	f := newRepoStackFixture(t)
+	f.commit(withFile(pluginFiles("conventions", "x\n"), ".config/zen/stack.yaml", "plugins:\n  - ./.config/zen/plugins/conventions\n"))
+	f.trust("main")
+	dir := stackFixture(t)
+	f.cfg.Stack = filepath.Join(dir, "top")
+
+	for _, mode := range []StackMode{ReviewStack, WorkStack} {
+		ref, err := f.cfg.ResolveStack(mode, "app", "")
+		if err != nil || ref == nil || ref.Source != "stack" {
+			t.Fatalf("mode %v: %+v, %v; want the user's top-level stack", mode, ref, err)
+		}
 	}
-	want := strings.Join(append([]string{ref.Launcher}, append(wantArgs, "--resume", "abc")...), "\n") + "\n"
-	if string(out) != want {
-		t.Errorf("stack ran as:\n%swant:\n%s", out, want)
+	plugins, err := f.cfg.RepoPlugins("app")
+	if err != nil || len(plugins.Dirs()) != 1 {
+		t.Fatalf("RepoPlugins: %+v, %v; want one plugin beside the user's stack", plugins, err)
 	}
 }
 
-func TestRepoStackPrecedence(t *testing.T) {
-	dir := stackFixture(t)
-	at := func(name string) string { return filepath.Join(dir, name) }
-
+func TestRepoPluginsNoneNamed(t *testing.T) {
 	tests := []struct {
-		name       string
-		mode       StackMode
-		file       string
-		flag       string
-		repoReview string
-		repo       string
-		wantSuffix string // of the launcher
-		wantSource string // prefix
+		name  string
+		files map[string]string
 	}{
-		{"review uses the repo's review_stack", ReviewStack, "review_stack: ./.config/zen/review\nstack: ./.config/zen/work\n", "", "", "", ".config/zen/review", ".config/zen/stack.yaml review_stack at main"},
-		{"review falls back to the repo's stack", ReviewStack, "stack: ./.config/zen/work\n", "", "", "", ".config/zen/work", ".config/zen/stack.yaml stack at main"},
-		{"work uses the repo's stack, never its review_stack", WorkStack, "review_stack: ./.config/zen/review\nstack: ./.config/zen/work\n", "", "", "", ".config/zen/work", ".config/zen/stack.yaml stack at main"},
-		{"work with only a review_stack falls through to the user's", WorkStack, "review_stack: ./.config/zen/review\n", "", "", "", "top", "stack"},
-		{"the repo's beats the user's top-level keys", ReviewStack, "review_stack: ./.config/zen/review\n", "", "", "", ".config/zen/review", ".config/zen/stack.yaml"},
-		{"the user's key for the repo beats the repo's", ReviewStack, "review_stack: ./.config/zen/review\n", "", at("repo-review"), "", "repo-review", "repos.app.review_stack"},
-		{"the user's stack for the repo beats the repo's", ReviewStack, "review_stack: ./.config/zen/review\n", "", "", at("repo"), "repo", "repos.app.stack"},
-		{"--stack beats the repo's", ReviewStack, "review_stack: ./.config/zen/review\n", at("flag"), "", "", "flag", "--stack"},
-		{"a file that names nothing falls through", ReviewStack, "# nothing yet\n", "", "", "", "top-review", "review_stack"},
+		{"no stack file", map[string]string{"README.md": "hello\n"}},
+		{"a file with only a comment", map[string]string{".config/zen/stack.yaml": "# nothing yet\n"}},
+		{"an empty list", map[string]string{".config/zen/stack.yaml": "plugins: []\n"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newRepoStackFixture(t)
-			f.commit(map[string]string{".config/zen/stack.yaml": tt.file, ".config/zen/review*": repoLauncher, ".config/zen/work*": repoLauncher})
+			f.commit(tt.files)
 			f.trust("main")
-			f.cfg.Stack, f.cfg.ReviewStack = at("top"), at("top-review")
-			rc := f.cfg.Repos["app"]
-			rc.ReviewStack, rc.Stack = tt.repoReview, tt.repo
-			f.cfg.Repos["app"] = rc
-
-			ref, err := f.cfg.ResolveStack(tt.mode, "app", tt.flag)
-			if err != nil || ref == nil {
-				t.Fatalf("ResolveStack: %+v, %v", ref, err)
-			}
-			if !strings.HasSuffix(ref.Launcher, tt.wantSuffix) {
-				t.Errorf("launcher = %q, want one ending %q", ref.Launcher, tt.wantSuffix)
-			}
-			if !strings.HasPrefix(ref.Source, tt.wantSource) {
-				t.Errorf("source = %q, want it to start %q", ref.Source, tt.wantSource)
+			plugins, err := f.cfg.RepoPlugins("app")
+			if err != nil || plugins != nil {
+				t.Fatalf("got %+v, %v; want none and no error", plugins, err)
 			}
 		})
 	}
 }
 
-func TestRepoStackWithoutAFileFallsThrough(t *testing.T) {
-	f := newRepoStackFixture(t)
-	f.commit(map[string]string{"README.md": "hello\n"})
-	f.trust("main")
-	dir := stackFixture(t)
-	f.cfg.Stack = filepath.Join(dir, "top")
-
-	ref, err := f.cfg.ResolveStack(ReviewStack, "app", "")
-	if err != nil || ref == nil || ref.Source != "stack" {
-		t.Fatalf("got %+v, %v; want the user's top-level stack", ref, err)
-	}
-}
-
-func TestRepoStackErrors(t *testing.T) {
+func TestRepoPluginsErrors(t *testing.T) {
 	tests := []struct {
 		name    string
 		file    string
 		ref     string
 		wantErr string
 	}{
-		{"a commit that does not exist names the key", "review_stack: ./.config/zen/launch\n", "origin/gone", `repos.app.repo_stack: "origin/gone" is not a commit`},
-		{"a file that is not YAML names the file and commit", "review_stack: [\n", "main", ".config/zen/stack.yaml at main"},
-		{"a launcher the repo does not ship names where it was read", "review_stack: ./.config/zen/missing {agent}\n", "main", ".config/zen/stack.yaml review_stack at main"},
-		{"an unclosed quote names where it was read", "review_stack: ./.config/zen/launch 'oops\n", "main", "never closed"},
+		{"a commit that does not exist names the key", "plugins:\n  - ./.config/zen/plugins/conventions\n", "origin/gone", `repos.app.repo_stack: "origin/gone" is not a commit`},
+		{"a file that is not YAML names the file and commit", "plugins: [\n", "main", ".config/zen/stack.yaml at main"},
+		{"a command is refused: the repository adds plugins only", "review_stack: ./.config/zen/launch\n", "main", "field review_stack not found"},
+		{"a plugin the repository does not ship", "plugins:\n  - ./.config/zen/plugins/missing\n", "main", `plugin "./.config/zen/plugins/missing" is not a directory at that commit`},
+		{"a plugin outside .config/zen", "plugins:\n  - ./src\n", "main", `plugin "./src" must be a directory under ./.config/zen/`},
+		{"a plugin that climbs out of .config/zen", "plugins:\n  - ./.config/zen/../../etc\n", "main", "must be a directory under ./.config/zen/"},
+		{"a plugin given as an absolute path", "plugins:\n  - /usr/share/plugins/x\n", "main", "must be a directory under ./.config/zen/"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newRepoStackFixture(t)
-			f.commit(map[string]string{".config/zen/stack.yaml": tt.file, ".config/zen/launch*": repoLauncher})
+			f.commit(withFile(pluginFiles("conventions", "x\n"), ".config/zen/stack.yaml", tt.file))
 			f.trust(tt.ref)
 
-			ref, err := f.cfg.ResolveStack(ReviewStack, "app", "")
+			plugins, err := f.cfg.RepoPlugins("app")
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-				t.Fatalf("got %+v, %v; want an error containing %q", ref, err, tt.wantErr)
+				t.Fatalf("got %+v, %v; want an error containing %q", plugins, err, tt.wantErr)
 			}
 		})
 	}
 }
 
-func TestRepoStackCopyIsMadeOncePerCommit(t *testing.T) {
+func TestRepoPluginsCopyIsMadeOncePerCommit(t *testing.T) {
 	f := newRepoStackFixture(t)
-	first := f.commit(map[string]string{".config/zen/stack.yaml": "stack: ./.config/zen/launch\n", ".config/zen/launch*": repoLauncher})
+	first := f.commit(withFile(pluginFiles("conventions", "v1\n"), ".config/zen/stack.yaml", "plugins:\n  - ./.config/zen/plugins/conventions\n"))
 	f.trust("main")
 
-	ref, err := f.cfg.ResolveStack(WorkStack, "app", "")
-	if err != nil || ref == nil {
-		t.Fatalf("ResolveStack: %+v, %v", ref, err)
+	if _, err := f.cfg.RepoPlugins("app"); err != nil {
+		t.Fatal(err)
 	}
-	// Something the stack wrote into its copy survives a second resolve.
-	marker := filepath.Join(Dir(), "repo-stacks", "app", first, ".config", "zen", "state")
+	// Something written into the copy survives a second read.
+	marker := filepath.Join(Dir(), "repo-stacks", "app", first, "marker")
 	if err := os.WriteFile(marker, []byte("kept"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.cfg.ResolveStack(WorkStack, "app", ""); err != nil {
+	if _, err := f.cfg.RepoPlugins("app"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(marker); err != nil {
@@ -249,10 +236,10 @@ func TestRepoStackCopyIsMadeOncePerCommit(t *testing.T) {
 	}
 
 	// A new commit on the named branch gets its own copy.
-	second := f.commit(map[string]string{".config/zen/launch*": repoLauncher + "# v2\n"})
-	ref, err = f.cfg.ResolveStack(WorkStack, "app", "")
-	if err != nil || ref == nil || !strings.Contains(ref.Launcher, second) {
-		t.Fatalf("after a new commit: %+v, %v; want the launcher under %s", ref, err, second)
+	second := f.commit(map[string]string{".config/zen/plugins/conventions/skills/conventions/SKILL.md": "v2\n"})
+	plugins, err := f.cfg.RepoPlugins("app")
+	if err != nil || len(plugins.Dirs()) != 1 || !strings.Contains(plugins.Dirs()[0], second) {
+		t.Fatalf("after a new commit: %+v, %v; want the plugin under %s", plugins, err, second)
 	}
 }
 

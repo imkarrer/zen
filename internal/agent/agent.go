@@ -45,6 +45,10 @@ type Agent interface {
 	// binary are unchanged. A nil st returns an agent that launches the
 	// binary directly.
 	WithStack(st *Stack) Agent
+	// WithPlugins returns a copy that loads the plugins in dirs as well as
+	// whatever its stack provides. An agent with no way to take a plugin
+	// directory on its command line returns itself unchanged.
+	WithPlugins(dirs []string) Agent
 
 	// StartCommand builds the shell command to launch the agent with an
 	// optional initial prompt and model. An empty prompt or model is omitted.

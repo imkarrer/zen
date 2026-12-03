@@ -2,10 +2,12 @@ package cmd
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/mgreau/zen/internal/agent"
 	"github.com/mgreau/zen/internal/config"
 	"github.com/mgreau/zen/internal/worktree"
 	"github.com/spf13/cobra"
@@ -59,17 +61,49 @@ func TestStackFlagRegisteredOnLaunchCommands(t *testing.T) {
 	}
 }
 
-func TestStackOriginNamesARepositorysOwnStack(t *testing.T) {
-	own := &config.StackRef{Value: "/x/launch", Source: config.RepoStackFile + " review_stack at origin/main (1a2b3c4)"}
-	if got, want := stackOrigin(own), "named by the repository: .config/zen/stack.yaml review_stack at origin/main (1a2b3c4)"; got != want {
-		t.Errorf("stackOrigin = %q, want %q", got, want)
+func TestRepoPluginsLinesSayWhatIsAddedAndWhetherItLoads(t *testing.T) {
+	if got := repoPluginsLines(nil, agent.New(agent.Claude, "claude")); got != nil {
+		t.Errorf("no plugins: got %q, want no lines", got)
 	}
-	for _, source := range []string{"--stack", "repos.app.review_stack", "stack"} {
-		if got := stackOrigin(&config.StackRef{Value: "/x/launch", Source: source}); got != "" {
-			t.Errorf("stackOrigin for %s = %q, want none", source, got)
+
+	// A clone whose main names one plugin.
+	base := t.TempDir()
+	t.Setenv("ZEN_HOME", filepath.Join(base, "zen-home"))
+	clone := filepath.Join(base, "app")
+	plugin := filepath.Join(clone, ".config", "zen", "plugins", "conventions")
+	if err := os.MkdirAll(plugin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for path, content := range map[string]string{
+		filepath.Join(plugin, "plugin.json"):                 "{}\n",
+		filepath.Join(clone, ".config", "zen", "stack.yaml"): "plugins:\n  - ./.config/zen/plugins/conventions\n",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if got := stackOrigin(nil); got != "" {
-		t.Errorf("stackOrigin(nil) = %q, want none", got)
+	for _, args := range [][]string{{"init", "-q", "-b", "main"}, {"add", "-A"}, {"-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "x"}} {
+		if out, err := exec.Command("git", append([]string{"-C", clone}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	c := &config.Config{Repos: map[string]config.RepoConfig{"app": {BasePath: base, RepoStack: "main"}}}
+	plugins, err := c.RepoPlugins("app")
+	if err != nil || plugins == nil {
+		t.Fatalf("RepoPlugins: %+v, %v", plugins, err)
+	}
+
+	claude := strings.Join(repoPluginsLines(plugins, agent.New(agent.Claude, "claude")), "\n")
+	for _, want := range []string{"conventions", "added by the repository: .config/zen/stack.yaml at main ("} {
+		if !strings.Contains(claude, want) {
+			t.Errorf("claude lines lack %q:\n%s", want, claude)
+		}
+	}
+	if strings.Contains(claude, "not loaded") {
+		t.Errorf("claude lines say the plugins are not loaded:\n%s", claude)
+	}
+	codex := strings.Join(repoPluginsLines(plugins, agent.New(agent.Codex, "codex")), "\n")
+	if !strings.Contains(codex, "not loaded: codex takes no plugin directory") {
+		t.Errorf("codex lines do not say the plugins are left out:\n%s", codex)
 	}
 }

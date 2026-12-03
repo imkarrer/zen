@@ -1,6 +1,9 @@
 package agent
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestStackCommands(t *testing.T) {
 	plain := &Stack{Launcher: "/nix/store/x/bin/zen-review", Dir: "/zen/stacks/app-pr-1"}
@@ -99,5 +102,38 @@ func TestWithStackKeepsBinAndLeavesOriginal(t *testing.T) {
 				t.Errorf("stacked Kind() = %q, want %q", stacked.Kind(), kind)
 			}
 		})
+	}
+}
+
+func TestClaudeLoadsExtraPluginsOnTopOfItsStack(t *testing.T) {
+	plugins := []string{"/z/repo-stacks/app/abc/.config/zen/plugins/conventions", "/z/with space/p"}
+	flags := " --plugin-dir '/z/repo-stacks/app/abc/.config/zen/plugins/conventions' --plugin-dir '/z/with space/p'"
+
+	bare := New(Claude, "claude").WithPlugins(plugins)
+	if got, want := bare.StartCommand("/review-pr", ""), "claude"+flags+" '/review-pr'"; got != want {
+		t.Errorf("start without a stack:\n got %s\nwant %s", got, want)
+	}
+	if got, want := bare.ResumeCommand("abc", "opus"), "claude"+flags+" --model 'opus' --resume 'abc'"; got != want {
+		t.Errorf("resume without a stack:\n got %s\nwant %s", got, want)
+	}
+
+	// The stack is applied after the plugins, as zen does, and both survive.
+	st := &Stack{Launcher: "/s/launch", Args: []string{"{agent}", "--"}, Dir: "/z/stacks/wt"}
+	stacked := New(Claude, "claude").WithPlugins(plugins).WithStack(st)
+	got := stacked.StartCommand("/review-pr", "")
+	if !strings.HasSuffix(got, "'/s/launch' 'claude' '--'"+flags+" '/review-pr'") {
+		t.Errorf("start through a stack puts the plugins after the stack's own words:\n got %s", got)
+	}
+
+	// No plugins leaves the command as it was.
+	if got, want := New(Claude, "claude").WithPlugins(nil).StartCommand("/review-pr", ""), "claude '/review-pr'"; got != want {
+		t.Errorf("no plugins: got %s, want %s", got, want)
+	}
+}
+
+func TestCodexIgnoresExtraPlugins(t *testing.T) {
+	plain := New(Codex, "codex").StartCommand("go", "")
+	if got := New(Codex, "codex").WithPlugins([]string{"/p"}).StartCommand("go", ""); got != plain {
+		t.Errorf("codex with plugins = %s, want it unchanged: %s", got, plain)
 	}
 }

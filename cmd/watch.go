@@ -753,9 +753,14 @@ func registerReviewSession(repo, worktreePath string) bool {
 		fmt.Printf("[%s] Warning: no agent-deck session for %s: %v\n", time.Now().Format(time.RFC3339), worktreePath, err)
 		return false
 	}
+	plugins, err := cfg.RepoPlugins(repo)
+	if err != nil {
+		fmt.Printf("[%s] Warning: no agent-deck session for %s: %v\n", time.Now().Format(time.RFC3339), worktreePath, err)
+		return false
+	}
 	ag := cfg.NewAgent("")
 	ensureReviewPrompt(ag)
-	command := stack.Apply(ag, worktreePath).StartCommand(ag.ReviewPrompt(worktreePath), "")
+	command := stack.Apply(ag.WithPlugins(plugins.Dirs()), worktreePath).StartCommand(ag.ReviewPrompt(worktreePath), "")
 	added, err := agentdeck.Register(worktreePath, command)
 	if err != nil {
 		fmt.Printf("[%s] Warning: agent-deck session for %s: %v\n", time.Now().Format(time.RFC3339), worktreePath, err)

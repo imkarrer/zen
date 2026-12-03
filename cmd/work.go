@@ -205,6 +205,10 @@ func runWorkNew(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	plugins, err := cfg.RepoPlugins(repo)
+	if err != nil {
+		return err
+	}
 
 	ui.LogInfo(fmt.Sprintf("Fetching origin/main in %s...", repo))
 	ui.LogInfo(fmt.Sprintf("Creating worktree %s (branch %s)...", worktreeName, gitBranch))
@@ -224,7 +228,9 @@ func runWorkNew(cmd *cobra.Command, args []string) error {
 	}
 
 	printStack(stack)
-	launchCmd := stack.Apply(ag, worktreePath).StartCommand(context, workNewModel)
+
+	printRepoPlugins(plugins, ag)
+	launchCmd := stack.Apply(ag.WithPlugins(plugins.Dirs()), worktreePath).StartCommand(context, workNewModel)
 
 	if workNewNoITerm {
 		fmt.Println()
