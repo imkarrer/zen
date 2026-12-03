@@ -53,8 +53,9 @@ func StacksDir(worktreePath string) string {
 // is the --stack value, which beats every config key. It returns nil, nil when
 // nothing is configured.
 //
-// Review: flag, repos.<repo>.review_stack, repos.<repo>.stack, review_stack,
-// stack. Work: flag, repos.<repo>.stack, stack.
+// Review: flag, repos.<repo>.review_stack, repos.<repo>.stack, the stack the
+// repository names for itself (see repoStackFor), review_stack, stack. Work:
+// flag, repos.<repo>.stack, the repository's own, stack.
 func (c *Config) ResolveStack(mode StackMode, repo, flag string) (*StackRef, error) {
 	rc := c.Repos[repo]
 	type candidate struct{ value, source string }
@@ -63,6 +64,21 @@ func (c *Config) ResolveStack(mode StackMode, repo, flag string) (*StackRef, err
 		cands = append(cands, candidate{rc.ReviewStack, fmt.Sprintf("repos.%s.review_stack", repo)})
 	}
 	cands = append(cands, candidate{rc.Stack, fmt.Sprintf("repos.%s.stack", repo)})
+	// The repository is read only when nothing above it applies, so a --stack
+	// flag or the user's own key for the repo never waits on git.
+	explicit := false
+	for _, cand := range cands {
+		explicit = explicit || strings.TrimSpace(cand.value) != ""
+	}
+	if !explicit {
+		own, err := c.repoStackFor(mode, repo)
+		if err != nil {
+			return nil, err
+		}
+		if own != nil {
+			cands = append(cands, candidate{own.value, own.source})
+		}
+	}
 	if mode == ReviewStack {
 		cands = append(cands, candidate{c.ReviewStack, "review_stack"})
 	}

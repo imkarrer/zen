@@ -279,8 +279,10 @@ The first value set wins, highest first:
 
 | Session | Precedence |
 |---------|------------|
-| PR review | `--stack`, `repos.<name>.review_stack`, `repos.<name>.stack`, `review_stack`, `stack` |
-| Feature work (including Slack tasks) | `--stack`, `repos.<name>.stack`, `stack` |
+| PR review | `--stack`, `repos.<name>.review_stack`, `repos.<name>.stack`, the repository's own stack, `review_stack`, `stack` |
+| Feature work (including Slack tasks) | `--stack`, `repos.<name>.stack`, the repository's own stack, `stack` |
+
+The repository's own stack applies only when `repos.<name>.repo_stack` is set; see [A stack the repository names](#a-stack-the-repository-names).
 
 With nothing set, zen launches `claude_bin` / `codex_bin` exactly as before. When a stack is used, `zen review` and `zen work` print a `Stack: <value>` line. A value whose executable does not exist, is not executable, or is not on `PATH`, or whose quotes do not close, fails the command before any worktree or terminal tab is created, naming the value and the flag or key it came from.
 
@@ -293,6 +295,38 @@ With `terminal: agent-deck`, a session launched through a stack is still tracked
 A stack stages its plugins in `./.agent-stacks/` in the current directory by default, which would land inside the worktree and make zen refuse to remove it. zen therefore exports `AGENT_STACKS_DIR=<zen home>/stacks/<worktree directory name>` (`~/.zen/stacks/` unless `ZEN_HOME` is set) so staging happens outside the worktree. zen deletes that directory when it removes the worktree, and a failure to delete it never fails the removal.
 
 `claude_bin` and `codex_bin` keep their meaning: zen still uses them for everything that is not launching a session, such as session migration through `codex app-server`.
+
+### A stack the repository names
+
+A repository can name the stack its sessions launch through, so each person who works on it need not configure one. It commits `.config/zen/stack.yaml`:
+
+```yaml
+review_stack: flox activate -d ./.config/zen/review-stack -- flox-agent launch {agent} --
+stack: ./.config/zen/launch          # optional: feature work, and reviews when review_stack is unset
+```
+
+Each value is a stack as described above. A word that starts with `./` is a path from the repository root, so the repository can ship the stack itself beside the file.
+
+zen ignores the file until you opt in for that repository, by naming the commit to read it from:
+
+```yaml
+repos:
+  app:
+    full_name: octo-sts/app
+    base_path: ~/git/repo-octo-sts-app
+    repo_stack: origin/main
+```
+
+A stack is a command zen runs on your machine before the agent starts, so the file is never read from a pull request's branch: a pull request that edits `.config/zen/` does not change the command its own review runs. zen reads the file from the commit `repo_stack` names in the repository's main clone (`<base_path>/<name>`), copies the repository's `.config/zen/` directory at that commit to `<zen home>/repo-stacks/<name>/<commit>/`, and resolves `./` words against that copy. `repo_stack` is any commit git can resolve there: a remote branch such as `origin/main`, a tag, or a full hash to pin one version. With a branch, the stack changes when you fetch.
+
+Your own `repos.<name>.review_stack` and `repos.<name>.stack` still win, and `--stack` beats everything. A repository's stack replaces your top-level `stack` for that repository; the two are not combined. When the repository's stack is used, zen prints where it was read under the `Stack:` line:
+
+```
+Stack: flox activate -d /Users/me/.zen/repo-stacks/app/1a2b3c4.../.config/zen/review-stack -- flox-agent launch {agent} --
+       named by the repository: .config/zen/stack.yaml review_stack at origin/main (1a2b3c4)
+```
+
+A `repo_stack` that is not a commit, a file that is not valid YAML, and a command whose executable is missing each fail the command before any worktree is created. A commit with no `.config/zen/stack.yaml`, or one that names no stack for the session, falls through to your top-level keys. zen does not remove copies of earlier commits.
 
 ### Example: a Nix stack
 

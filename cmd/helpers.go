@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"strings"
 
 	"github.com/mgreau/zen/internal/agent"
 	"github.com/mgreau/zen/internal/config"
@@ -97,7 +98,20 @@ func stackModeFor(t worktree.Type) config.StackMode {
 func printStack(ref *config.StackRef) {
 	if ref != nil {
 		fmt.Printf("Stack: %s\n", ui.CyanText(ref.Value))
+		if note := stackOrigin(ref); note != "" {
+			fmt.Printf("       %s\n", note)
+		}
 	}
+}
+
+// stackOrigin says where a stack the repository named for itself was read,
+// so the user sees that the command is the repository's and at which commit.
+// It is empty for a stack from the user's own config or the --stack flag.
+func stackOrigin(ref *config.StackRef) string {
+	if ref == nil || !strings.HasPrefix(ref.Source, config.RepoStackFile) {
+		return ""
+	}
+	return "named by the repository: " + ref.Source
 }
 
 // hasAgentSession reports whether the agent has any session for the worktree.

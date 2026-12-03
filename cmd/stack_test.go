@@ -58,3 +58,18 @@ func TestStackFlagRegisteredOnLaunchCommands(t *testing.T) {
 		}
 	}
 }
+
+func TestStackOriginNamesARepositorysOwnStack(t *testing.T) {
+	own := &config.StackRef{Value: "/x/launch", Source: config.RepoStackFile + " review_stack at origin/main (1a2b3c4)"}
+	if got, want := stackOrigin(own), "named by the repository: .config/zen/stack.yaml review_stack at origin/main (1a2b3c4)"; got != want {
+		t.Errorf("stackOrigin = %q, want %q", got, want)
+	}
+	for _, source := range []string{"--stack", "repos.app.review_stack", "stack"} {
+		if got := stackOrigin(&config.StackRef{Value: "/x/launch", Source: source}); got != "" {
+			t.Errorf("stackOrigin for %s = %q, want none", source, got)
+		}
+	}
+	if got := stackOrigin(nil); got != "" {
+		t.Errorf("stackOrigin(nil) = %q, want none", got)
+	}
+}
