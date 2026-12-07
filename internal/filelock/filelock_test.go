@@ -3,6 +3,7 @@ package filelock
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -82,5 +83,17 @@ func TestReleaseTwice(t *testing.T) {
 	}
 	if err := l.Release(); err != nil {
 		t.Errorf("second Release = %v, want nil", err)
+	}
+}
+
+func TestAcquireMissingDirectory(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "missing", "x.lock")
+	lock, err := Acquire(path)
+	if err == nil {
+		lock.Release()
+		t.Fatal("Acquire in a missing directory should fail")
+	}
+	if !strings.Contains(err.Error(), path) {
+		t.Errorf("error %q should name the lock path", err)
 	}
 }

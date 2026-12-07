@@ -1135,3 +1135,61 @@ func TestAddRepoRejectsInvalidNames(t *testing.T) {
 		t.Errorf("config changed after rejected AddRepo calls:\n%s", raw)
 	}
 }
+
+// AddRepo must leave a config it cannot parse exactly as it found it.
+func TestAddRepoMalformedConfig(t *testing.T) {
+	const bad = "repos: [unclosed\n"
+	path := writeTestConfig(t, bad)
+	if _, err := AddRepo("zen", RepoConfig{FullName: "mgreau/zen", BasePath: "~/src"}); err == nil {
+		t.Fatal("AddRepo should fail on a config it cannot parse")
+	}
+	if raw, _ := os.ReadFile(path); string(raw) != bad {
+		t.Errorf("AddRepo changed an unparseable config:\n%s", raw)
+	}
+}
+
+// The lock file lives beside config.yaml, so a directory zen cannot write
+// to fails at the lock, before the config is read or replaced.
+func TestAddRepoUnwritableConfigDir(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	path := writeTestConfig(t, "repos: {}\n")
+	dir := filepath.Dir(path)
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o755) })
+
+	_, err := AddRepo("zen", RepoConfig{FullName: "mgreau/zen", BasePath: "~/src"})
+	if err == nil || !strings.Contains(err.Error(), "lock") {
+		t.Fatalf("AddRepo in a read-only directory: err = %v, want a lock error", err)
+	}
+}
+
+func TestWriteFileAtomicErrors(t *testing.T) {
+	t.Run("missing directory", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "missing", "config.yaml")
+		if err := writeFileAtomic(path, []byte("x"), 0o644); err == nil {
+			t.Error("writeFileAtomic into a missing directory should fail")
+		}
+	})
+
+	t.Run("target is a directory", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "config.yaml")
+		if err := os.MkdirAll(filepath.Join(target, "child"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeFileAtomic(target, []byte("x"), 0o644); err == nil {
+			t.Fatal("writeFileAtomic over a non-empty directory should fail")
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 {
+			t.Errorf("a failed rename left its temp file behind: %v", entries)
+		}
+	})
+}
